@@ -6,13 +6,12 @@ import time
 import re
 from typing import Union, List, Set, Tuple
 
-import pandas as pd
 import psutil
 
 from reddit_filter_utils import (
     parse_arguments, Config, MemoryMonitor, load_filter_values,
     collect_input_files, generate_output_path, FileReader, json_loads,
-    DataNormalizer, setup_logging
+    DataNormalizer, setup_logging, field_matches, write_dataframe
 )
 
 
@@ -26,15 +25,16 @@ def process_file_python(
         config: Config,
         log,
         file_reader: FileReader
-) -> Tuple[str, int, int, int]:
-    """Process file using Python's zstandard library"""
+) -> Tuple[str, int, int, int, bool]:
+    """Process file using Python's zstandard library.
+
+    Returns (file_path, lines, matched, error_lines, failed). failed is True when the
+    file could not be read to the end or the output could not be written.
+    """
     matched_records = []
     lines_processed = 0
     error_lines = 0
-
-    value = None
-    if len(values) == 1 and not regex:
-        value = min(values)
+    failed = False
 
     process = psutil.Process()
 
@@ -42,23 +42,10 @@ def process_file_python(
         for line in file_reader.yield_lines(file_path):
             try:
                 obj = json_loads(line)
-                matched = False
-                observed = obj[field].lower()
-
-                if regex:
-                    for reg in values:
-                        if reg.search(observed):
-                            matched = True
-                            break
-                else:
-                    if value is not None:
-                        matched = (observed == value)
-                    else:
-                        matched = (observed in values)
-
-                if matched:
+                if field_matches(obj, field, values, regex):
                     matched_records.append(obj)
-            except (KeyError, json.JSONDecodeError, AttributeError):
+            except (json.JSONDecodeError, AttributeError):
+                # Not valid JSON, or valid JSON that is not an object
                 error_lines += 1
 
             lines_processed += 1
@@ -71,41 +58,28 @@ def process_file_python(
                     f"{len(matched_records):,} matched, CPU: {cpu}%, RAM: {mem:.2f} GB")
 
     except Exception as err:
-        log.error(f"Error processing {file_path}: {err}")
-        return file_path, lines_processed, 0, error_lines
+        # Keep what was read so far: a damaged dump or a disk read error still gives the first part
+        log.error(f"Error processing {file_path} after {lines_processed:,} lines: {err}")
+        failed = True
 
+    status = "⚠ Partial" if failed else "✓ Completed"
     if matched_records:
         try:
-            df = pd.DataFrame(matched_records)
-            df = DataNormalizer.normalize_dataframe(df, config)
-
-            if output_format == 'parquet':
-                df.to_parquet(
-                    output_path,
-                    engine='pyarrow',
-                    compression=config.get('output', 'parquet_compression'),
-                    index=False
-                )
-            elif output_format == 'csv':
-                compression = config.get('output', 'csv_compression')
-                df.to_csv(
-                    output_path,
-                    compression=compression,
-                    index=False
-                )
+            df = DataNormalizer.to_dataframe(matched_records, config)
+            write_dataframe(df, output_path, output_format, config)
 
             log.info(
-                f"✓ Completed {os.path.basename(file_path)}: {lines_processed:,} lines, "
+                f"{status} {os.path.basename(file_path)}: {lines_processed:,} lines, "
                 f"{len(matched_records):,} matched, {error_lines:,} errors -> {output_path}")
         except Exception as e:
             log.error(f"Failed to write output file {output_path}: {e}")
-            return file_path, lines_processed, 0, error_lines
+            return file_path, lines_processed, 0, error_lines, True
     else:
         log.info(
-            f"✓ Completed {os.path.basename(file_path)}: {lines_processed:,} lines, "
+            f"{status} {os.path.basename(file_path)}: {lines_processed:,} lines, "
             f"0 matched, {error_lines:,} errors (no output file created)")
 
-    return file_path, lines_processed, len(matched_records), error_lines
+    return file_path, lines_processed, len(matched_records), error_lines, failed
 
 
 def main():
@@ -114,7 +88,7 @@ def main():
     log = setup_logging(config)
 
     log.info("=" * 80)
-    log.info("Method 1 (Zstandard) - Reddit Dump Filter")
+    log.info("Method 2 (Python zstandard) - Reddit Dump Filter")
     log.info("=" * 80)
     log.info(f"Input directory: {args.input}")
     log.info(f"Output directory: {args.output_dir}")
@@ -140,6 +114,7 @@ def main():
     total_lines = 0
     total_matched = 0
     total_errors = 0
+    failed_files = []
     start_time = time.time()
 
     log.info("=" * 80)
@@ -150,7 +125,7 @@ def main():
         for input_file in input_files:
             output_path = generate_output_path(
                 input_file, args.output_dir, args.format, config)
-            file_path, lines_processed, matched_count, error_count = process_file_python(
+            file_path, lines_processed, matched_count, error_count, failed = process_file_python(
                 input_file,
                 args.field,
                 values,
@@ -166,6 +141,8 @@ def main():
             total_lines += lines_processed
             total_matched += matched_count
             total_errors += error_count
+            if failed:
+                failed_files.append(file_path)
 
             progress_pct = (total_processed / len(input_files)) * 100
             mem_stats = memory_monitor.get_usage_stats()
@@ -207,6 +184,12 @@ def main():
         for f in output_files
     ) if output_files else 0
     log.info(f"Total output size: {total_size / (1024 ** 2):.2f} MB")
+
+    if failed_files:
+        log.error(f"{len(failed_files)} file(s) had errors, their output may be incomplete:")
+        for file_path in failed_files:
+            log.error(f"  {file_path}")
+        sys.exit(1)
 
 
 if __name__ == '__main__':

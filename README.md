@@ -49,7 +49,9 @@ pip3 install -r requirements.txt
 
 **Run:** `reddit_zst_filter_zstd_jq.py`
 
-Uses Unix pipes (`zstd` + `jq` + `gsplit`) for streaming processing. Minimizes RAM usage by not storing data in memory.
+Uses Unix pipes (`zstd` + `jq` + GNU `split`, installed as `gsplit` on macOS) for streaming processing. Minimizes RAM usage by not storing data in memory.
+
+At start the script checks that these tools are installed and stops with a message if one is missing. It needs a Unix shell, so on Windows run it inside WSL.
 
 ### Features
 
@@ -199,6 +201,16 @@ python reddit_zst_filter_zstandard.py /path/to/dumps \
 
 ---
 
+## Matching Rules
+
+Both methods match the same way:
+
+- Case is ignored, for exact values and for regex patterns: `--value AskReddit` and `--value askreddit` find the same rows. The jq method ignores case for ASCII letters only, which covers subreddit and author names.
+- Numbers and booleans are compared as text, so `--field score --value 5` works.
+- Records where the field is missing or null never match and are not counted as errors.
+
+---
+
 ## Available Fields
 
 - `author` — Comment/post author
@@ -228,6 +240,12 @@ Each input `.zst` file is processed separately and outputs its own file:
 - **Parquet:** `output/RC_2023-01.parquet`
 - **CSV:** `output/RC_2023-01.csv` or `output/RC_2023-01.csv.gz` (if compression enabled)
 
+Values are kept as they are in the dump: nulls stay null (an empty cell in CSV), integer columns stay integers, and nested fields such as `gildings` are written as JSON text.
+
+Each file is written as `<name>.tmp` first and renamed when complete, so a file with the final name is never half-written (for example after Ctrl+C).
+
+If a dump cannot be read to the end (for example a damaged download or a disk read error), the rows read before the error are still written, the file is listed at the end of the log, and the script exits with code 1.
+
 ### Logging
 
 Both methods log:
@@ -236,7 +254,7 @@ Both methods log:
 - Records matched per file
 - Final statistics (total lines, matches, errors, processing rate)
 
-Logs are saved to `logs/reddit_filter.log` with file rotation.
+Logs are saved to `logs/bot.log` with file rotation (set in the `logging` section of `config.json`).
 
 ---
 
@@ -293,20 +311,13 @@ sudo apt install zstd coreutils jq
 **Windows:**
 Use WSL (see Installation above)
 
-### reddit_zst_filter_zstd_jq Returns Empty Results
+### reddit_zst_filter_zstd_jq: Missing Required Tools
 
-Check that `jq` and `gsplit` are installed:
+The script needs `zstd`, `jq` and GNU `split`. On Linux and WSL GNU `split` is the normal `split`; on macOS `brew install coreutils` installs it as `gsplit` (the built-in macOS `split` has no `--filter` option). Check with:
 ```bash
-which jq gsplit
-```
-
-If `gsplit` not found, reinstall `coreutils`:
-```bash
-# macOS
-brew reinstall coreutils
-
-# Linux
-sudo apt install --reinstall coreutils
+which zstd jq
+split --version | head -1    # Linux / WSL: should say "GNU coreutils"
+gsplit --version | head -1   # macOS
 ```
 
 ---
@@ -324,7 +335,7 @@ sudo apt install --reinstall coreutils
 ### For reddit_zst_filter_zstd_jq
 - `zstd` (zstandard command-line tool)
 - `jq` (JSON processor)
-- `gsplit` (part of coreutils)
+- GNU `split` (part of coreutils; installed as `gsplit` on macOS)
 
 See `requirements.txt` for full list.
 
@@ -335,12 +346,26 @@ See `requirements.txt` for full list.
 ```
 .
 ├── reddit_filter_utils.py          # Shared utilities
-├── reddit_zst_filter_shell.py      # Method 1 (Shell Pipes)
-├── reddit_zst_filter_python.py     # Method 2 (Python)
+├── reddit_zst_filter_zstd_jq.py    # Method 1 (Shell Pipes)
+├── reddit_zst_filter_zstandard.py  # Method 2 (Python)
 ├── config.json                     # Configuration
 ├── requirements.txt                # Python dependencies
+├── tests/                          # Tests (pytest)
 └── logs/                           # Processing logs
 ```
+
+---
+
+## Tests
+
+The tests generate tiny `.zst` files, so no real dumps are needed:
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+The tests of the jq method run only where `zstd`, `jq` and GNU `split` are installed (Linux, macOS, WSL) and are skipped elsewhere.
 
 ---
 
