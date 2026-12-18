@@ -45,7 +45,7 @@ LINES = [
     '{"id":"n4","subreddit":"europeans","body":"x"}',
     # other subreddits with Cyrillic
     '{"id":"n5","subreddit":"pics","body":"' + "Київ " * 40 + '"}',
-    # subreddit null / missing -> error, not a match
+    # subreddit null / missing -> not a match and not an error
     '{"id":"e1","subreddit":null,"body":"x"}',
     '{"id":"e2","body":"no subreddit key"}',
     # malformed JSON that contains the pattern -> error, not a match
@@ -61,10 +61,12 @@ def reference(lines):
     for line in lines:
         try:
             obj = json.loads(line)
-            if obj[FIELD].lower() in VALUES:
-                ids.add(obj["id"])
-        except (KeyError, json.JSONDecodeError, AttributeError):
+        except json.JSONDecodeError:
             errors += 1
+            continue
+        value = obj.get(FIELD)
+        if value is not None and str(value).lower() in VALUES:
+            ids.add(obj["id"])
     return ids, errors
 
 
@@ -82,7 +84,7 @@ def make_config(tmp):
 def run(tmp, config, log, prefilter, fields=None, batch_size=100000, tag=""):
     dump = os.path.join(tmp, "RC_test.zst")
     out = os.path.join(tmp, f"out{tag}.csv")
-    _, lines, matched, errors = process_file_python(
+    _, lines, matched, errors, _ = process_file_python(
         dump, FIELD, VALUES, False, out, "csv", config, log, FileReader(config),
         prefilter=prefilter, fields=fields, batch_size=batch_size)
     df = pd.read_csv(out, dtype=str, keep_default_na=False)

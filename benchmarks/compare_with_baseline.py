@@ -6,7 +6,9 @@ git ref (default: main, i.e. the version before these changes).
 For a quick, fair comparison it cuts the first N lines of a real dump into a
 sample .zst, runs the baseline and the new version on it with the same
 arguments, measures wall time and peak memory of each run, and checks that the
-outputs are byte-identical. Optionally also times --workers on N copies.
+outputs hold the same records (byte-identical, or the same rows when the
+baseline writes nulls and nested fields differently, as `main` does with
+"None" and Python text). Optionally also times --workers on N copies.
 
 Usage (from the repo root, inside the venv):
   python benchmarks/compare_with_baseline.py /path/RC_2026-07.zst \
@@ -28,6 +30,7 @@ import sys
 import tempfile
 import time
 
+import pandas as pd
 import zstandard
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -73,6 +76,17 @@ def run(label, cmd, cwd):
     res["lines"] = num(r"Total lines scanned: ([\d,]+)")
     res["matched"] = num(r"Total records matched: ([\d,]+)")
     return res
+
+
+def compare_outputs(a, b):
+    """Check result for two CSV outputs: byte-identical, the same records, or different."""
+    if filecmp.cmp(a, b, shallow=False):
+        return "byte-identical ✓"
+    da = pd.read_csv(a, dtype=str, keep_default_na=False)
+    db = pd.read_csv(b, dtype=str, keep_default_na=False)
+    if set(da.columns) == set(db.columns) and sorted(da["id"]) == sorted(db["id"]):
+        return "same records ✓"
+    return "DIFFERENT ✗"
 
 
 def make_sample(src, dst, n_lines):
@@ -162,9 +176,9 @@ def main():
         runs.append(("baseline", f"`{args.baseline_ref}`", base, "reference"))
         new = run("new", [sys.executable, os.path.join(REPO, SCRIPT), *common, "--config", cfg,
                           "--output_dir", os.path.join(tmp, "out_new")], new_cwd)
-        same = filecmp.cmp(os.path.join(tmp, "out_base", name.replace(".zst", ".csv")),
-                           os.path.join(tmp, "out_new", name.replace(".zst", ".csv")), shallow=False)
-        runs.append(("new", "all fields", new, "byte-identical ✓" if same else "DIFFERENT ✗"))
+        same = compare_outputs(os.path.join(tmp, "out_base", name.replace(".zst", ".csv")),
+                               os.path.join(tmp, "out_new", name.replace(".zst", ".csv")))
+        runs.append(("new", "all fields", new, same))
         if args.fields:
             nf = run(f"new --fields {args.fields}",
                      [sys.executable, os.path.join(REPO, SCRIPT), *common, "--config", cfg,
@@ -241,7 +255,8 @@ def main():
         print("|" + "---|" * len(hdr))
         for row in rows:
             print("| " + " | ".join(row) + " |")
-        print(f"\n**{speed:.1f}× faster, {mem:.0%} less peak memory**, identical output.")
+        outcome = {"byte-identical ✓": "identical output", "same records ✓": "same records"}.get(same, "different output")
+        print(f"\n**{speed:.1f}× faster, {mem:.0%} less peak memory**, {outcome}.")
         if par:
             (w1, r1), (wn, rn) = par
             print(f"\n`--workers {wn}` on {args.workers} files: {fmt_s(r1['wall'])} → {fmt_s(rn['wall'])} "

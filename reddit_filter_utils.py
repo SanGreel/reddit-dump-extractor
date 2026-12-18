@@ -53,7 +53,8 @@ def setup_logging(config: Config) -> logging.Logger:
     log_file_handler = logging.handlers.RotatingFileHandler(
         os.path.join(log_dir, config.get('logging', 'log_file_name')),
         maxBytes=config.get('logging', 'log_max_bytes'),
-        backupCount=config.get('logging', 'log_backup_count')
+        backupCount=config.get('logging', 'log_backup_count'),
+        encoding='utf-8'
     )
     log_file_handler.setFormatter(log_formatter)
     log.addHandler(log_file_handler)
@@ -156,30 +157,128 @@ class MemoryMonitor:
         }
 
 
+def value_to_text(value: Any) -> Optional[str]:
+    """Text form of a JSON value: None stays None, nested values become JSON."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list)):
+        return orjson.dumps(value).decode('utf-8')
+    return str(value)
+
+
+def field_matches(record: Dict[str, Any], field: str,
+                  values: Union[Set[str], List[re.Pattern]], regex: bool) -> bool:
+    """Check record[field] against the filter values, ignoring case.
+
+    Numbers and booleans are compared as text. A missing or null field never matches.
+    """
+    text = value_to_text(record.get(field))
+    if text is None:
+        return False
+    if regex:
+        return any(reg.search(text) for reg in values)
+    return text.lower() in values
+
+
 class DataNormalizer:
+    # Columns holding only these kinds of values (and nulls) keep a nullable typed dtype
+    TYPED_COLUMNS = {
+        'integer': 'Int64',
+        'floating': 'Float64',
+        'mixed-integer-float': 'Float64',
+        'boolean': 'boolean',
+    }
+
+    @staticmethod
+    def to_dataframe(records: List[Dict[str, Any]], config: Config,
+                     columns: Optional[List[str]] = None) -> pd.DataFrame:
+        # dtype=object keeps ints as ints: by default pandas turns an int column with nulls into floats
+        df = pd.DataFrame(records, columns=columns, dtype=object)
+        return DataNormalizer.normalize_dataframe(df, config)
+
     @staticmethod
     def normalize_dataframe(df: pd.DataFrame, config: Config) -> pd.DataFrame:
-        for field in config.get('data_normalization', 'problematic_fields'):
-            if field in df.columns:
-                df[field] = df[field].astype(str)
+        """Give every column one type that CSV and Parquet can store.
+
+        Numbers and booleans keep nullable types. Other columns and the fields listed in
+        config become text, with nested values written as JSON. Nulls stay null.
+        """
+        text_fields = set(config.get('data_normalization', 'problematic_fields'))
         for col in df.columns:
-            if df[col].dtype == 'object':
-                df[col] = df[col].astype(str)
+            kind = pd.api.types.infer_dtype(df[col], skipna=True)
+            dtype = DataNormalizer.TYPED_COLUMNS.get(kind)
+            if dtype is not None and col not in text_fields:
+                try:
+                    df[col] = df[col].astype(dtype)
+                    continue
+                except (TypeError, ValueError, OverflowError):
+                    pass  # e.g. an int too big for int64: store it as text
+            if kind not in ('string', 'empty'):
+                df[col] = df[col].map(value_to_text, na_action='ignore')
+            df[col] = df[col].astype('string')
         return df
 
 
-def build_jq_filter(field: str, values: Union[Set[str], List[re.Pattern]], regex: bool) -> str:
-    """Build jq filter expression based on field, values, and regex flag"""
-    if regex:
-        patterns = '|'.join(str(p.pattern) for p in values)
-        return fr'select(.{field} | test(\"{patterns}\"))'
-    else:
-        if len(values) == 1:
-            value = min(values)
-            return fr'select(.{field} == \"{value}\")'
+def write_dataframe(df: pd.DataFrame, output_path: str, output_format: str, config: Config) -> None:
+    """Write df to output_path through a temporary file.
+
+    The output gets its final name only once it is complete, so an interrupted
+    or failed write never leaves a truncated file that looks finished.
+    """
+    tmp_path = output_path + '.tmp'
+    try:
+        if output_format == 'parquet':
+            df.to_parquet(
+                tmp_path,
+                engine='pyarrow',
+                compression=config.get('output', 'parquet_compression'),
+                index=False
+            )
         else:
-            values_str = ', '.join(fr'\"{v}\"' for v in values)
-            return f'select(.{field} | IN({values_str}))'
+            df.to_csv(
+                tmp_path,
+                compression=config.get('output', 'csv_compression'),
+                index=False
+            )
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def build_jq_filter(field: str, values: Union[Set[str], List[re.Pattern]], regex: bool) -> str:
+    """Build a jq expression that keeps the records matching field and values.
+
+    Same rules as field_matches: case is ignored (jq's ascii_downcase only covers
+    ASCII letters), numbers and booleans are compared as text, and a missing or
+    null field never matches. Values are written as JSON strings, which jq reads
+    as string literals, so quotes and backslashes in them are safe.
+    """
+    path = f'.[{json.dumps(field)}]'
+    text = f'({path} | tostring)'
+    if regex:
+        pattern = '|'.join(p.pattern for p in values)
+        condition = f'{text} | test({json.dumps(pattern)}; "i")'
+    else:
+        literals = ', '.join(json.dumps(v) for v in sorted(values))
+        condition = f'{text} | ascii_downcase | IN({literals})'
+    return f'select({path} != null and ({condition}))'
+
+
+def build_jq_program(jq_filter: str) -> str:
+    """Build the jq program run on each chunk with `jq -c -n`.
+
+    It prints the matching records and then, as the last line, the number of
+    lines it read. That line is a plain number, never a record, so the caller
+    can report lines scanned and not only lines matched. Each input is wrapped
+    in [.] so that the final null can only mean "no more input".
+    """
+    return (
+        'foreach ((inputs | [.]), null) as $item (0;\n'
+        '  if $item then . + 1 else . end;\n'
+        f'  if $item then ($item[0] | {jq_filter}) else . end)\n'
+    )
 
 
 # Values that are safe for the byte-level prefilter: plain ASCII names
@@ -192,7 +291,9 @@ def build_prefilter(field: str, values, regex: bool, log: logging.Logger):
     """
     Build a bytes regex that finds candidate lines before JSON parsing.
 
-    It matches  "<field>" : "<one of values>"  anywhere in the raw line.
+    It matches  "<field>" : "<one of values>"  anywhere in the raw line, and
+    also the unquoted form  "<field>" : <value>  that numbers and booleans
+    have (e.g. "score":5), since field_matches compares those as text.
     It is a superset check: every line the exact filter would accept
     contains this text, so results are identical; lines it lets through
     by accident (e.g. the value inside crosspost_parent_list) are still
@@ -208,7 +309,8 @@ def build_prefilter(field: str, values, regex: bool, log: logging.Logger):
         log.info("Prefilter disabled: field/values are not plain ASCII names")
         return None
     alternation = b'|'.join(re.escape(v.encode()) for v in sorted(values))
-    pattern = b'"' + re.escape(field.encode()) + rb'"\s*:\s*"(?:' + alternation + b')"'
+    pattern = (b'"' + re.escape(field.encode()) + rb'"\s*:\s*(?:"(?:' + alternation + rb')"'
+               rb'|(?:' + alternation + rb')[\s,}])')
     log.info(f"Prefilter enabled on raw bytes: {pattern.decode()} (case-insensitive)")
     return re.compile(pattern, re.IGNORECASE)
 
@@ -293,7 +395,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--chunk_size",
         type=int,
-        help="Lines per chunk for shell method (default: 1000000)",
+        help="Lines per chunk, used only by the zstd_jq method (default: 1000000)",
         default=1000000
     )
 
@@ -355,7 +457,7 @@ def load_filter_values(args: argparse.Namespace, log: logging.Logger) -> Union[S
         regexes = []
         for reg in values:
             try:
-                regexes.append(re.compile(reg))
+                regexes.append(re.compile(reg, re.IGNORECASE))
             except re.error as e:
                 log.error(f"Invalid regex pattern '{reg}': {e}")
                 sys.exit(1)

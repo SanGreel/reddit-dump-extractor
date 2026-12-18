@@ -15,7 +15,7 @@ This repository provides **two separate methods** for processing large volumes o
 
 > **Note.** The byte-level prefilter and streaming output (`--fields`), described in
 > [Faster filtering and flat memory](#faster-filtering-and-flat-memory), are implemented
-> in `reddit_zst_filter_zstandard.py` only; `reddit_zst_filter_zstd_jq.py` is unchanged.
+> in `reddit_zst_filter_zstandard.py` only; `reddit_zst_filter_zstd_jq.py` does not have them.
 > With `--fields`, the Python method writes matches in batches instead of keeping them
 > in memory (under 1 GB per run on full monthly comment dumps in our runs), so it also
 > covers the limited-RAM case. The shell method is still available if you prefer `jq`.
@@ -56,7 +56,9 @@ pip3 install -r requirements.txt
 
 **Run:** `reddit_zst_filter_zstd_jq.py`
 
-Uses Unix pipes (`zstd` + `jq` + `gsplit`) for streaming processing. Minimizes RAM usage by not storing data in memory.
+Uses Unix pipes (`zstd` + `jq` + GNU `split`, installed as `gsplit` on macOS) for streaming processing. Minimizes RAM usage by not storing data in memory.
+
+At start the script checks that these tools are installed and stops with a message if one is missing. It needs a Unix shell, so on Windows run it inside WSL.
 
 ### Features
 
@@ -172,9 +174,10 @@ python reddit_zst_filter_zstandard.py <input_folder> [options]
 
 **Byte-level prefilter (on by default for exact matching).** Before parsing JSON,
 each raw block is searched with one compiled regex for
-`"<field>" : "<value1|value2|...>"` (case-insensitive). Only matching lines are
-parsed; the exact check on the parsed object is unchanged, so the matched
-records are identical. Lines that match only by accident (e.g. the value inside
+`"<field>" : "<value1|value2|...>"` (case-insensitive; the value may also be
+unquoted, for numbers and booleans). Only matching lines are parsed; the exact
+check on the parsed object is unchanged, so the matched records are identical.
+Lines that match only by accident (e.g. the value inside
 `crosspost_parent_list`) are still rejected by the exact check.
 The prefilter is switched off automatically in `--regex` mode and for values
 that are not plain ASCII names. Note: malformed lines are then counted only
@@ -218,6 +221,13 @@ Comments `RC_2026-07` + `RC_2026-08` (739M lines, two runs in parallel,
 
 Outputs of the original and the prefiltered run are cell-by-cell identical.
 Equivalence on edge cases: `python tests/test_equivalence.py`.
+
+These numbers were measured before the fixes for matching and output were
+added. Since then nulls stay null and nested fields are written as JSON, so the
+output is no longer byte-identical to `main` (which writes `None` and Python
+text); the benchmark checks that it holds the same records instead. On a
+synthetic 1M-line comment dump the fixes did not change the speed (10.1 s
+before, 10.5 s after, same peak memory).
 
 Reproduce the comparison on your own dump (baseline = `main`, output checked
 byte-for-byte, peak memory measured per run):
@@ -269,6 +279,16 @@ python reddit_zst_filter_zstandard.py /path/to/dumps \
 
 ---
 
+## Matching Rules
+
+Both methods match the same way:
+
+- Case is ignored, for exact values and for regex patterns: `--value AskReddit` and `--value askreddit` find the same rows. The jq method ignores case for ASCII letters only, which covers subreddit and author names.
+- Numbers and booleans are compared as text, so `--field score --value 5` works.
+- Records where the field is missing or null never match and are not counted as errors.
+
+---
+
 ## Available Fields
 
 - `author` — Comment/post author
@@ -297,6 +317,12 @@ Each input `.zst` file is processed separately and outputs its own file:
 
 - **Parquet:** `output/RC_2023-01.parquet`
 - **CSV:** `output/RC_2023-01.csv` or `output/RC_2023-01.csv.gz` (if compression enabled)
+
+Values are kept as they are in the dump: nulls stay null (an empty cell in CSV), integer columns stay integers, and nested fields such as `gildings` are written as JSON text. With `--fields`, Parquet stores every column as text (see [Faster filtering and flat memory](#faster-filtering-and-flat-memory)).
+
+Each file is written as `<name>.tmp` first and renamed when complete, so a file with the final name is never half-written (for example after Ctrl+C).
+
+If a dump cannot be read to the end (for example a damaged download or a disk read error), the rows read before the error are still written, the file is listed at the end of the log, and the script exits with code 1.
 
 ### Logging
 
@@ -363,20 +389,13 @@ sudo apt install zstd coreutils jq
 **Windows:**
 Use WSL (see Installation above)
 
-### reddit_zst_filter_zstd_jq Returns Empty Results
+### reddit_zst_filter_zstd_jq: Missing Required Tools
 
-Check that `jq` and `gsplit` are installed:
+The script needs `zstd`, `jq` and GNU `split`. On Linux and WSL GNU `split` is the normal `split`; on macOS `brew install coreutils` installs it as `gsplit` (the built-in macOS `split` has no `--filter` option). Check with:
 ```bash
-which jq gsplit
-```
-
-If `gsplit` not found, reinstall `coreutils`:
-```bash
-# macOS
-brew reinstall coreutils
-
-# Linux
-sudo apt install --reinstall coreutils
+which zstd jq
+split --version | head -1    # Linux / WSL: should say "GNU coreutils"
+gsplit --version | head -1   # macOS
 ```
 
 ---
@@ -394,7 +413,7 @@ sudo apt install --reinstall coreutils
 ### For reddit_zst_filter_zstd_jq
 - `zstd` (zstandard command-line tool)
 - `jq` (JSON processor)
-- `gsplit` (part of coreutils)
+- GNU `split` (part of coreutils; installed as `gsplit` on macOS)
 
 See `requirements.txt` for full list.
 
@@ -409,10 +428,25 @@ See `requirements.txt` for full list.
 ├── reddit_zst_filter_zstandard.py  # Method 2 (Python)
 ├── config.json                     # Configuration
 ├── requirements.txt                # Python dependencies
-├── tests/test_equivalence.py       # Prefilter / streaming / workers equivalence tests
+├── tests/                          # Tests (pytest) and prefilter / streaming / workers equivalence tests
 ├── benchmarks/compare_with_baseline.py  # Speed & memory vs. a baseline git ref
 └── logs/                           # Processing logs
 ```
+
+---
+
+## Tests
+
+The tests generate tiny `.zst` files, so no real dumps are needed:
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+The tests of the jq method run only where `zstd`, `jq` and GNU `split` are installed (Linux, macOS, WSL) and are skipped elsewhere.
+
+The prefilter, streaming and `--workers` checks run as a script: `python tests/test_equivalence.py`.
 
 ---
 

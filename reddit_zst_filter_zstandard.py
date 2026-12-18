@@ -16,7 +16,7 @@ from reddit_filter_utils import (
     parse_arguments, Config, MemoryMonitor, load_filter_values,
     collect_input_files, generate_output_path, FileReader, json_loads,
     DataNormalizer, setup_logging, build_prefilter, iter_candidate_lines,
-    resolve_fields, format_eta
+    resolve_fields, format_eta, field_matches, write_dataframe
 )
 
 
@@ -28,6 +28,10 @@ class OutputWriter:
     (original behaviour, all columns).
     With `fields`: keeps only those columns and, for CSV, appends to the output
     file every `batch_size` records, so memory stays flat on huge files.
+
+    Output goes to a temporary file that gets its final name only in close(),
+    so an interrupted or failed run never leaves a half-written file that
+    looks finished.
     """
 
     def __init__(self, output_path: str, output_format: str, config: Config,
@@ -43,6 +47,7 @@ class OutputWriter:
         self.written = 0
         self.count = 0
         self.parquet_writer = None
+        self.tmp_path = output_path + '.tmp'
 
     def add(self, obj: dict):
         if self.fields is not None:
@@ -53,8 +58,7 @@ class OutputWriter:
             self._flush()
 
     def _frame(self) -> pd.DataFrame:
-        df = pd.DataFrame(self.buffer, columns=self.fields) if self.fields else pd.DataFrame(self.buffer)
-        return DataNormalizer.normalize_dataframe(df, self.config)
+        return DataNormalizer.to_dataframe(self.buffer, self.config, columns=self.fields)
 
     def _flush(self):
         if not self.buffer:
@@ -64,7 +68,7 @@ class OutputWriter:
             self._write_parquet_batch(df)
         else:
             df.to_csv(
-                self.output_path,
+                self.tmp_path,
                 mode='w' if self.written == 0 else 'a',
                 header=self.written == 0,
                 compression=self.config.get('output', 'csv_compression'),
@@ -86,7 +90,7 @@ class OutputWriter:
         if self.parquet_writer is None:
             schema = pa.schema([(c, pa.string()) for c in self.fields])
             self.parquet_writer = pq.ParquetWriter(
-                self.output_path, schema,
+                self.tmp_path, schema,
                 compression=self.config.get('output', 'parquet_compression'))
         arrays = []
         for c in self.fields:
@@ -96,30 +100,32 @@ class OutputWriter:
         self.parquet_writer.write_table(pa.Table.from_arrays(arrays, schema=self.parquet_writer.schema))
 
     def close(self):
-        """Write whatever is left. Returns True if an output file exists."""
+        """Write whatever is left and give the file its final name. Returns True if an output file exists."""
         if self.stream:
             self._flush()
             if self.parquet_writer is not None:
                 self.parquet_writer.close()
-            return self.written > 0
+                self.parquet_writer = None
+            if self.written == 0:
+                return False
+            os.replace(self.tmp_path, self.output_path)
+            return True
         if not self.buffer:
             return False
-        df = self._frame()
-        if self.output_format == 'parquet':
-            df.to_parquet(
-                self.output_path,
-                engine='pyarrow',
-                compression=self.config.get('output', 'parquet_compression'),
-                index=False
-            )
-        else:
-            df.to_csv(
-                self.output_path,
-                compression=self.config.get('output', 'csv_compression'),
-                index=False
-            )
+        write_dataframe(self._frame(), self.output_path, self.output_format, self.config)
         self.buffer = []
         return True
+
+    def abort(self):
+        """Remove the temporary file after an error or Ctrl+C."""
+        if self.parquet_writer is not None:
+            try:
+                self.parquet_writer.close()
+            except Exception:
+                pass
+            self.parquet_writer = None
+        if os.path.exists(self.tmp_path):
+            os.remove(self.tmp_path)
 
 
 def process_file_python(
@@ -135,24 +141,24 @@ def process_file_python(
         prefilter=None,
         fields: Optional[List[str]] = None,
         batch_size: int = 100000,
-) -> Tuple[str, int, int, int]:
+) -> Tuple[str, int, int, int, bool]:
     """
     Process one .zst file using Python's zstandard library.
 
     With a prefilter, only lines whose raw bytes contain  "field":"value"
     are parsed; the exact check below is unchanged, so the matched records
     are the same. Malformed lines are then counted only among candidates.
+
+    Returns (file_path, lines, matched, error_lines, failed). failed is True when the
+    file could not be read to the end or the output could not be written.
     """
     if log is None:  # inside a worker process
         log = logging.getLogger("reddit_filter")
     writer = OutputWriter(output_path, output_format, config, fields, batch_size)
     lines_processed = 0
     error_lines = 0
+    failed = False
     name = os.path.basename(file_path)
-
-    value = None
-    if len(values) == 1 and not regex:
-        value = min(values)
 
     process = psutil.Process()
     process.cpu_percent()  # first call always returns 0.0; prime it
@@ -164,16 +170,10 @@ def process_file_python(
         nonlocal error_lines
         try:
             obj = json_loads(line)
-            observed = obj[field].lower()
-            if regex:
-                matched = any(reg.search(observed) for reg in values)
-            elif value is not None:
-                matched = observed == value
-            else:
-                matched = observed in values
-            if matched:
+            if field_matches(obj, field, values, regex):
                 writer.add(obj)
-        except (KeyError, json.JSONDecodeError, AttributeError):
+        except (json.JSONDecodeError, AttributeError):
+            # Not valid JSON, or valid JSON that is not an object
             error_lines += 1
 
     try:
@@ -198,25 +198,34 @@ def process_file_python(
                     f"CPU: {process.cpu_percent()}%, RAM: {mem:.2f} GB")
 
     except Exception as err:
-        log.error(f"Error processing {file_path}: {err}")
-        return file_path, lines_processed, 0, error_lines
+        # Keep what was read so far: a damaged dump or a disk read error still gives the first part
+        log.error(f"Error processing {file_path} after {lines_processed:,} lines: {err}")
+        failed = True
+    except BaseException:
+        writer.abort()
+        raise
 
     try:
         created = writer.close()
     except Exception as e:
+        writer.abort()
         log.error(f"Failed to write output file {output_path}: {e}")
-        return file_path, lines_processed, 0, error_lines
+        return file_path, lines_processed, 0, error_lines, True
+    except BaseException:
+        writer.abort()
+        raise
 
+    status = "⚠ Partial" if failed else "✓ Completed"
     if created:
         log.info(
-            f"✓ Completed {name}: {lines_processed:,} lines, "
+            f"{status} {name}: {lines_processed:,} lines, "
             f"{writer.count:,} matched, {error_lines:,} errors -> {output_path}")
     else:
         log.info(
-            f"✓ Completed {name}: {lines_processed:,} lines, "
+            f"{status} {name}: {lines_processed:,} lines, "
             f"0 matched, {error_lines:,} errors (no output file created)")
 
-    return file_path, lines_processed, writer.count, error_lines
+    return file_path, lines_processed, writer.count, error_lines, failed
 
 
 def _init_worker(log_queue):
@@ -242,7 +251,7 @@ def main():
     batch_size = args.batch_size or config._config.get('processing', {}).get('batch_size', 100000)
 
     log.info("=" * 80)
-    log.info("Method 1 (Zstandard) - Reddit Dump Filter")
+    log.info("Method 2 (Python zstandard) - Reddit Dump Filter")
     log.info("=" * 80)
     log.info(f"Input directory: {args.input}")
     log.info(f"Output directory: {args.output_dir}")
@@ -277,6 +286,7 @@ def main():
     total_lines = 0
     total_matched = 0
     total_errors = 0
+    failed_files = []
     start_time = time.time()
 
     log.info("=" * 80)
@@ -295,7 +305,9 @@ def main():
 
     def account(result):
         nonlocal total_processed, total_lines, total_matched, total_errors
-        file_path, lines_processed, matched_count, error_count = result
+        file_path, lines_processed, matched_count, error_count, failed = result
+        if failed:
+            failed_files.append(file_path)
         if matched_count > 0 and os.path.exists(output_of[file_path]):
             created_files.append(output_of[file_path])
         total_processed += 1
@@ -352,6 +364,12 @@ def main():
     log.info(f"Output files created: {len(created_files)}")
     total_size = sum(os.path.getsize(f) for f in created_files)
     log.info(f"Total output size: {total_size / (1024 ** 2):.2f} MB")
+
+    if failed_files:
+        log.error(f"{len(failed_files)} file(s) had errors, their output may be incomplete:")
+        for file_path in failed_files:
+            log.error(f"  {file_path}")
+        sys.exit(1)
 
 
 if __name__ == '__main__':
