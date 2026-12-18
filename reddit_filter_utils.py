@@ -267,17 +267,29 @@ def build_jq_filter(field: str, values: Union[Set[str], List[re.Pattern]], regex
 
 
 def build_jq_program(jq_filter: str) -> str:
-    """Build the jq program run on each chunk with `jq -c -n`.
+    """Build the jq program run on each chunk with `jq -c -n -R`.
 
-    It prints the matching records and then, as the last line, the number of
-    lines it read. That line is a plain number, never a record, so the caller
-    can report lines scanned and not only lines matched. Each input is wrapped
-    in [.] so that the final null can only mean "no more input".
+    jq reads raw lines (-R) and parses each one with fromjson inside try, so a
+    malformed line or a line that is not a JSON object is counted as an error
+    and skipped, like in the Python method, instead of stopping jq and losing
+    the rest of the chunk.
+
+    It prints the matching records and then, as the last line, the array
+    [lines read, error lines]. That line is never a record, so the caller can
+    report lines scanned and errors and not only lines matched. Each line is
+    wrapped in an object, so the final null can only mean "no more input".
     """
     return (
-        'foreach ((inputs | [.]), null) as $item (0;\n'
-        '  if $item then . + 1 else . end;\n'
-        f'  if $item then ($item[0] | {jq_filter}) else . end)\n'
+        'def bad: .bad or (.value | type) != "object";\n'
+        'foreach ((inputs | try {value: fromjson} catch {bad: true}), null) as $item\n'
+        '  ({lines: 0, errors: 0};\n'
+        '   if $item == null then .\n'
+        '   else .lines += 1 | if ($item | bad) then .errors += 1 else . end\n'
+        '   end;\n'
+        '   if $item == null then [.lines, .errors]\n'
+        '   elif ($item | bad) then empty\n'
+        f'   else ($item.value | {jq_filter})\n'
+        '   end)\n'
     )
 
 

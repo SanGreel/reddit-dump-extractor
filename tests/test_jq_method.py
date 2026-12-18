@@ -3,13 +3,18 @@
 The pipeline needs bash, zstd, jq and GNU split, so most of these tests run
 only on Linux, macOS or WSL and are skipped elsewhere.
 """
+import json
 import shutil
 import sys
+
+import zstandard
 
 import pandas as pd
 import pytest
 
-from conftest import JQ_SCRIPT, PYTHON_SCRIPT, read_parquet_output, run_filter, write_corrupt_zst
+from conftest import (
+    JQ_SCRIPT, PYTHON_SCRIPT, RECORDS, read_parquet_output, run_filter, write_corrupt_zst,
+)
 
 HAS_TOOLS = (
     sys.platform != "win32"
@@ -64,6 +69,30 @@ def test_jq_method_keeps_rows_read_before_an_error(tmp_path, config_path):
     assert "RC_2020-02.zst" in result.stderr
     rows = read_parquet_output(out, "RC_2020-02")
     assert 0 < len(rows) < 3000
+
+
+@needs_tools
+def test_jq_method_skips_malformed_lines_like_python_method(tmp_path, config_path):
+    """A bad line is counted as an error and the rest of the chunk is still read."""
+    dump_dir = tmp_path / "dumps"
+    dump_dir.mkdir()
+    lines = [json.dumps(r, separators=(",", ":"), ensure_ascii=False) for r in RECORDS]
+    # A malformed line, a number, a null and an array, before the matching records
+    lines[1:1] = ['{"id": "bad", "subreddit": "AskReddit"', "5", "null", "[1, 2]"]
+    (dump_dir / "RC_2020-03.zst").write_bytes(
+        zstandard.ZstdCompressor().compress("\n".join(lines).encode("utf-8")))
+
+    args = ["--format", "parquet", "--value", "askreddit", "--no_prefilter"]
+    py = run_filter(PYTHON_SCRIPT, dump_dir, tmp_path / "py", config_path, *args)
+    jq = run_filter(JQ_SCRIPT, dump_dir, tmp_path / "jq", config_path, *args[:-1])
+    assert py.returncode == 0, py.stderr
+    assert jq.returncode == 0, jq.stderr
+
+    for result in (py, jq):
+        assert f"Total lines scanned: {len(lines)}" in result.stderr
+        assert "Total errors: 4" in result.stderr
+    pd.testing.assert_frame_equal(read_parquet_output(tmp_path / "jq", "RC_2020-03"),
+                                  read_parquet_output(tmp_path / "py", "RC_2020-03"))
 
 
 def test_jq_method_stops_when_tools_are_missing(dump_dir, tmp_path, config_path):

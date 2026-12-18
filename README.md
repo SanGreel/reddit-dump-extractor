@@ -286,6 +286,7 @@ Both methods match the same way:
 - Case is ignored, for exact values and for regex patterns: `--value AskReddit` and `--value askreddit` find the same rows. The jq method ignores case for ASCII letters only, which covers subreddit and author names.
 - Numbers and booleans are compared as text, so `--field score --value 5` works.
 - Records where the field is missing or null never match and are not counted as errors.
+- Lines that are not valid JSON objects are counted as errors and skipped, in both methods.
 
 ---
 

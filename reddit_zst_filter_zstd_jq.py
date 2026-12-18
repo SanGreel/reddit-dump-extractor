@@ -85,7 +85,7 @@ def process_file_shell(
             f.write(build_jq_program(jq_filter))
 
         chunk_cmd = (
-            f'jq -c -n -f {shlex.quote(program_path)} '
+            f'jq -c -n -R -f {shlex.quote(program_path)} '
             f'> {shlex.quote(temp_dir)}/chunk_"$FILE".json'
         )
         # pipefail: a zstd error (e.g. a damaged file) makes the command fail, not only a split error
@@ -143,8 +143,9 @@ def process_file_shell(
                             if isinstance(record, dict):
                                 all_records.append(record)
                             else:
-                                # Last line of a chunk: the number of lines jq read
-                                lines_processed += record
+                                # Last line of a chunk: [lines jq read, malformed or non-object lines]
+                                lines_processed += record[0]
+                                error_lines += record[1]
             except Exception as e:
                 log.error(f"Error reading chunk {chunk_file}: {e}")
                 failed = True
