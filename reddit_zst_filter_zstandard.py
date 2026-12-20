@@ -748,7 +748,7 @@ def main():
     log.info(f"Total records matched: {total_matched:,}")
     log.info(f"Total errors: {total_errors:,}" + (" (among prefiltered candidates)" if prefilter else ""))
     log.info(f"Elapsed time: {elapsed:.1f} seconds")
-    if total_lines > 0:
+    if total_lines > 0 and elapsed > 0:  # elapsed can be 0.0 on Windows for a tiny file
         log.info(f"Processing rate: {total_lines / elapsed:.0f} lines/second")
     log.info(f"Output directory: {args.output_dir}")
 
