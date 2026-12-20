@@ -5,7 +5,9 @@ have the monthly dump torrents. API: https://arctic-shift.photon-reddit.com
 """
 import calendar
 import hashlib
+import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -25,6 +27,10 @@ KINDS = {"comments": ("comments", "RC"), "submissions": ("posts", "RS")}
 FILTER_FIELDS = ("subreddit", "author")
 
 MIN_PAGE = 100  # limit=auto returns >= 100 rows unless the range is exhausted
+
+DEFAULT_SEED = "reddit-dump-extractor-v1"
+# Aim for about this many records per sample time slot (by API endpoint)
+SLOT_TARGETS = {"comments": 1000, "posts": 200}
 NICE_MINUTES = [1, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720,
                 1440, 2880, 4320, 10080]
 
@@ -93,6 +99,106 @@ def download_month(client: "ArcticClient", endpoint: str, field: str, values, ty
                 writer.add(record)
                 added += 1
     return added
+
+
+class SamplePlan:
+    """How each value-month is sampled: slot length and the slots each batch used.
+
+    Saved as JSON next to the data. A saved plan always wins over the command
+    line (its seed and records per batch), so later batches continue exactly
+    where earlier ones stopped and any batch can be reproduced.
+    """
+
+    def __init__(self, path: str, seed: str, slot_target: int, target: int, log: logging.Logger):
+        self.path = path
+        self.lock = threading.Lock()
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
+            if self.data["seed"] != seed or self.data["target"] != target:
+                log.info(f"Using the saved sample plan {path} (seed {self.data['seed']!r}, "
+                         f"{self.data['target']:,} records per batch) instead of seed {seed!r}, "
+                         f"{target:,} records, so batches stay consistent")
+        else:
+            self.data = {"seed": seed, "slot_target": slot_target, "target": target, "entries": {}}
+
+    @property
+    def seed(self) -> str:
+        return self.data["seed"]
+
+    @property
+    def target(self) -> int:
+        return self.data["target"]
+
+    def entry(self, value: str, ym: str, count_for) -> dict:
+        """The plan of one value-month; count_for() is called only when it is new."""
+        key = f"{value.lower()}|{ym}"
+        with self.lock:
+            entry = self.data["entries"].get(key)
+        if entry is not None:
+            return entry
+        count = count_for()
+        start, end = month_bounds(ym)
+        month_minutes = (end - start) // 60
+        entry = {
+            "count_estimate": count,
+            # a month with fewer records than one batch is one slot: batch 1 takes it all
+            "slot_minutes": month_minutes if count <= self.target
+            else choose_slot_minutes(count, month_minutes, self.data["slot_target"]),
+            "batches": {},
+        }
+        with self.lock:
+            return self.data["entries"].setdefault(key, entry)
+
+    def set_batch(self, value: str, ym: str, batch: int, info: dict):
+        with self.lock:
+            self.data["entries"][f"{value.lower()}|{ym}"]["batches"][str(batch)] = info
+
+    def save(self):
+        with self.lock:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=1, sort_keys=True)
+            os.replace(tmp, self.path)
+
+
+def sample_month(client: "ArcticClient", plan: SamplePlan, endpoint: str, field: str, values, value: str,
+                 ym: str, batch: int, writer, fields: Optional[List[str]], count_for) -> dict:
+    """Add batch `batch` of the sample of one value-month to writer.
+
+    The month is cut into equal time slots, put in a fixed pseudo-random order
+    (slot_order). Batch 1 takes whole slots from the top of that order until it
+    has at least plan.target records; batch K continues where batch K-1 stopped,
+    so batches never overlap and all of them together are the full month. Each
+    record gets `batch` and `slot_start`.
+
+    Returns {"rows", "complete_month", "batch_info"}; save batch_info in the plan
+    (plan.set_batch) once the output is written.
+    """
+    entry = plan.entry(value, ym, lambda: count_for(value, ym))
+    start, end = month_bounds(ym)
+    slot_s = entry["slot_minutes"] * 60
+    n_slots = -(-(end - start) // slot_s)
+    earlier = {int(b): v for b, v in entry["batches"].items() if int(b) < batch}
+    if earlier and max(v["end_pos"] for v in earlier.values()) >= n_slots:
+        return {"rows": 0, "complete_month": True, "batch_info": None}  # earlier batches took it all
+    for b in range(1, batch):
+        if b not in earlier:
+            raise RuntimeError(f"batch {b} is missing for {value} {ym} - run --batch {b} first")
+    prev_end = max((v["end_pos"] for v in earlier.values()), default=0)
+    order = slot_order(plan.seed, value, ym, n_slots)
+    api_fields = list(dict.fromkeys([*fields, field])) if fields else None
+    pos, rows = prev_end, 0
+    while pos < n_slots and rows < plan.target:
+        s0 = start + order[pos] * slot_s
+        s1 = min(s0 + slot_s, end)
+        for record in client.fetch_range(endpoint, field, value, s0, s1, api_fields):
+            if field_matches(record, field, values, False):
+                writer.add({**record, "batch": batch, "slot_start": s0})
+                rows += 1
+        pos += 1
+    return {"rows": rows, "complete_month": pos >= n_slots,
+            "batch_info": {"start_pos": prev_end, "end_pos": pos, "rows": rows}}
 
 
 class Stop(Exception):

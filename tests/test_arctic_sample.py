@@ -1,0 +1,135 @@
+"""--sample: reproducible random samples in batches, from the fake Arctic Shift API."""
+import json
+
+from conftest import PYTHON_SCRIPT, read_parquet_output, run_arctic, run_filter
+from fake_arctic import make_records, month_bounds
+
+START, END = month_bounds("2020-01")
+JAN = ("--start", "2020-01", "--end", "2020-01")
+
+
+def sample(fake, out, config_path, *args):
+    return run_arctic(fake, out, config_path, "--format", "parquet", "--value", "AskReddit",
+                      "--kind", "comments", *JAN, *args)
+
+
+def sample_ids(out, batch=1):
+    return read_parquet_output(out, f"RC_2020-01_sample_b{batch}")["id"].tolist()
+
+
+def last_record(out):
+    return json.loads((out / "_manifest.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+
+
+def test_sample_is_reproducible(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+
+    first = sample(fake_arctic, tmp_path / "a", config_path, "--sample", "100")
+    second = sample(fake_arctic, tmp_path / "b", config_path, "--sample", "100")
+
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 0, second.stderr
+    ids = sample_ids(tmp_path / "a")
+    assert 100 <= len(ids) < 600
+    assert ids == sample_ids(tmp_path / "b")
+
+
+def test_other_seed_gives_other_sample(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+
+    sample(fake_arctic, tmp_path / "a", config_path, "--sample", "100")
+    sample(fake_arctic, tmp_path / "b", config_path, "--sample", "100", "--seed", "other")
+
+    assert sample_ids(tmp_path / "a") != sample_ids(tmp_path / "b")
+
+
+def test_batches_do_not_overlap_and_cover_month(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+    out = tmp_path / "out"
+    batches = []
+    for batch in range(1, 20):
+        result = sample(fake_arctic, out, config_path, "--sample", "100", "--batch", str(batch))
+        assert result.returncode == 0, result.stderr
+        record = last_record(out)
+        if record["rows"]:
+            batches.append(set(sample_ids(out, batch)))
+        if record["complete_month"]:
+            break
+
+    assert len(batches) > 1
+    assert set().union(*batches) == {f"r{i}" for i in range(600)}
+    assert sum(len(b) for b in batches) == 600  # pairwise disjoint
+
+
+def test_small_month_is_complete_in_batch_one(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(60, "AskReddit", START, END)
+    out = tmp_path / "out"
+
+    result = sample(fake_arctic, out, config_path, "--sample", "100")
+
+    assert result.returncode == 0, result.stderr
+    assert len(sample_ids(out)) == 60
+    assert last_record(out)["complete_month"] is True
+
+
+def test_batch_two_needs_batch_one(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+    out = tmp_path / "out"
+
+    result = sample(fake_arctic, out, config_path, "--sample", "100", "--batch", "2")
+
+    assert result.returncode == 1
+    record = last_record(out)
+    assert record["status"] == "failed"
+    assert "run --batch 1 first" in record["error"]
+
+
+def test_saved_plan_is_reused_with_other_target(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+    out = tmp_path / "out"
+    assert sample(fake_arctic, out, config_path, "--sample", "100").returncode == 0
+    ids = sample_ids(out)
+
+    again = sample(fake_arctic, out, config_path, "--sample", "50", "--redo")
+
+    assert again.returncode == 0, again.stderr
+    assert "saved sample plan" in again.stderr
+    assert sample_ids(out) == ids
+
+
+def test_sample_rows_carry_batch_and_slot_start(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+    out = tmp_path / "out"
+
+    sample(fake_arctic, out, config_path, "--sample", "100", "--fields", "id,body")
+
+    df = read_parquet_output(out, "RC_2020-01_sample_b1")
+    assert list(df.columns) == ["id", "body", "batch", "slot_start"]
+    assert set(df["batch"].astype(int)) == {1}
+    slot_starts = df["slot_start"].astype(int)
+    assert ((slot_starts >= START) & (slot_starts < END)).all()
+
+
+def test_sample_plan_file_is_written(fake_arctic, tmp_path, config_path):
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+    out = tmp_path / "out"
+
+    sample(fake_arctic, out, config_path, "--sample", "100")
+
+    plan = json.loads((out / "_sample_plan_comments.json").read_text(encoding="utf-8"))
+    assert plan["seed"] == "reddit-dump-extractor-v1" and plan["target"] == 100
+    entry = plan["entries"]["askreddit|2020-01"]
+    assert entry["count_estimate"] == 600
+    assert entry["batches"]["1"]["start_pos"] == 0 and entry["batches"]["1"]["rows"] >= 100
+
+
+def test_sample_needs_source_arctic(dump_dir, tmp_path, config_path):
+    result = run_filter(PYTHON_SCRIPT, dump_dir, tmp_path / "out", config_path, "--sample", "10")
+    assert result.returncode == 2
+    assert "--sample needs --source arctic" in result.stderr
+
+
+def test_batch_needs_sample(fake_arctic, tmp_path, config_path):
+    result = sample(fake_arctic, tmp_path / "out", config_path, "--batch", "2")
+    assert result.returncode == 2
+    assert "--batch needs --sample" in result.stderr

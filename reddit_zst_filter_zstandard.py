@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Union, List, Set, Tuple, Optional
 
@@ -352,12 +353,23 @@ def add_python_method_arguments(parser):
         type=float,
         help="Minimum seconds between API requests, over all workers (default: 0.5, i.e. 2 requests/s)"
     )
+    arctic.add_argument(
+        "--sample",
+        type=int,
+        help="Download a reproducible random sample of about N records per value and month, "
+             "instead of whole months")
+    arctic.add_argument(
+        "--batch",
+        type=int,
+        help="With --sample: batch number (default: 1). Batch 2 is another sample of the same size "
+             "that never overlaps batch 1, and so on")
+    arctic.add_argument("--seed", help="With --sample: seed of the random order (default: reddit-dump-extractor-v1)")
     arctic.add_argument("--api_url", help=argparse.SUPPRESS)
     arctic.add_argument("--retry_delay", type=float, default=5.0, help=argparse.SUPPRESS)
 
 
 # Options that only mean something with --source arctic
-ARCTIC_ONLY_OPTIONS = ("start", "end", "kind", "min_interval")
+ARCTIC_ONLY_OPTIONS = ("start", "end", "kind", "min_interval", "sample", "batch", "seed")
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
@@ -366,7 +378,7 @@ def parse_python_arguments():
     add_python_method_arguments(parser)
     args = parser.parse_args()
     if args.source == 'arctic':
-        from reddit_arctic_source import DEFAULT_API, FILTER_FIELDS, last_full_month
+        from reddit_arctic_source import DEFAULT_API, DEFAULT_SEED, FILTER_FIELDS, last_full_month
         if args.input is not None:
             parser.error("--source arctic downloads from the API; leave out the input folder")
         if args.field not in FILTER_FIELDS:
@@ -382,6 +394,17 @@ def parse_python_arguments():
         if args.start > args.end:
             parser.error("--start is after --end")
         args.kind = args.kind or 'both'
+        if args.sample is None:
+            for name in ("batch", "seed"):
+                if getattr(args, name) is not None:
+                    parser.error(f"--{name} needs --sample")
+        elif args.sample < 1:
+            parser.error("--sample must be at least 1")
+        else:
+            args.batch = 1 if args.batch is None else args.batch
+            args.seed = args.seed or DEFAULT_SEED
+            if args.batch < 1:
+                parser.error("--batch must be at least 1")
         args.min_interval = 0.5 if args.min_interval is None else args.min_interval
         args.api_url = args.api_url or DEFAULT_API
     else:
@@ -401,17 +424,21 @@ def parse_python_arguments():
 
 def run_arctic(args, config, log, values, fields, batch_size, signature, manifest):
     """--source arctic: download each month from the Arctic Shift API into files named like the dumps."""
-    from reddit_arctic_source import ArcticClient, KINDS, Stop, download_month, month_list
+    from reddit_arctic_source import (
+        ArcticClient, KINDS, SLOT_TARGETS, SamplePlan, Stop, download_month, month_bounds, month_list,
+        sample_month,
+    )
 
     typed = typed_values(args.value)
     partition = typed if args.partition_by_value else None
     kinds = ['comments', 'submissions'] if args.kind == 'both' else [args.kind]
+    suffix = f"_sample_b{args.batch}" if args.sample else ""
     jobs = []
     for kind in kinds:
         endpoint, prefix = KINDS[kind]
         for ym in month_list(args.start, args.end):
-            output_path = generate_output_path(f"{prefix}_{ym}.zst", args.output_dir, args.format, config)
-            jobs.append((f"arctic:{kind}:{ym}", endpoint, ym, output_path))
+            output_path = generate_output_path(f"{prefix}_{ym}{suffix}.zst", args.output_dir, args.format, config)
+            jobs.append((f"arctic:{kind}:{ym}{':' + suffix[1:] if suffix else ''}", kind, ym, output_path))
     if not args.redo:
         done = {job for job in jobs if is_done(manifest.get(job[0]), signature, args.output_dir)}
         if done:
@@ -422,6 +449,40 @@ def run_arctic(args, config, log, values, fields, batch_size, signature, manifes
         return
 
     client = ArcticClient(args.api_url, args.min_interval, log, args.retry_delay)
+    out_fields = fields
+    plans = {}
+    if args.sample:
+        if fields:
+            out_fields = fields + [f for f in ("batch", "slot_start") if f not in fields]
+        for kind in kinds:
+            endpoint = KINDS[kind][0]
+            plans[kind] = SamplePlan(os.path.join(args.output_dir, f"_sample_plan_{kind}.json"),
+                                     args.seed, SLOT_TARGETS[endpoint], args.sample, log)
+
+    statistics, statistics_lock = {}, threading.Lock()
+
+    def count_for(endpoint, value, ym):
+        """Records in one value-month, to choose the sample's slot length."""
+        if args.field == 'subreddit':
+            with statistics_lock:
+                if (endpoint, value) not in statistics:
+                    try:
+                        statistics[(endpoint, value)] = client.time_series_counts(
+                            endpoint, value, args.start, args.end)
+                    except Stop:
+                        raise
+                    except Exception:  # noqa: BLE001 - not available for every month
+                        statistics[(endpoint, value)] = {}
+            if ym in statistics[(endpoint, value)]:
+                return statistics[(endpoint, value)][ym]
+        a, b = month_bounds(ym)
+        try:
+            return client.exact_count(endpoint, args.field, value, a, b)
+        except Stop:
+            raise
+        except Exception:  # noqa: BLE001
+            return client.month_count(endpoint, args.field, value, ym)  # last resort: estimate
+
     workers = max(1, min(args.workers, len(jobs)))
     rate = f"{1 / args.min_interval:.1f}" if args.min_interval else "unlimited"
     log.info(f"{len(jobs)} month(s) to download (workers: {workers}, at most {rate} requests/s)")
@@ -434,25 +495,42 @@ def run_arctic(args, config, log, values, fields, batch_size, signature, manifes
         return [p for p in paths if os.path.exists(p)]
 
     def run_job(job):
-        """Runs in a worker thread. Returns (task, output_path, rows, error) or None when stopping."""
-        task, endpoint, ym, output_path = job
+        """Runs in a worker thread. Returns (task, output_path, rows, error, extra) or None when stopping."""
+        task, kind, ym, output_path = job
+        endpoint = KINDS[kind][0]
         if partition:
-            writer = PartitionedWriter(output_path, args.field, partition, args.format, config, fields, batch_size)
+            writer = PartitionedWriter(output_path, args.field, partition, args.format, config, out_fields,
+                                       batch_size)
         else:
-            writer = OutputWriter(output_path, args.format, config, fields, batch_size)
+            writer = OutputWriter(output_path, args.format, config, out_fields, batch_size)
+        extra = {}
         try:
-            rows = download_month(client, endpoint, args.field, values, list(typed.values()), ym, writer, fields)
-            writer.close()
+            if args.sample:
+                plan = plans[kind]
+                results = [sample_month(client, plan, endpoint, args.field, values, value, ym, args.batch,
+                                        writer, fields, lambda v, m: count_for(endpoint, v, m))
+                           for value in typed.values()]
+                writer.close()
+                for value, result in zip(typed.values(), results):
+                    if result["batch_info"]:
+                        plan.set_batch(value, ym, args.batch, result["batch_info"])
+                plan.save()
+                rows = sum(r["rows"] for r in results)
+                extra["complete_month"] = all(r["complete_month"] for r in results)
+            else:
+                rows = download_month(client, endpoint, args.field, values, list(typed.values()), ym,
+                                      writer, fields)
+                writer.close()
         except Stop:
             writer.abort()
             return None
         except Exception as exc:  # the month is retried on the next run
             writer.abort()
-            return task, output_path, 0, f"{type(exc).__name__}: {str(exc)[:200]}"
+            return task, output_path, 0, f"{type(exc).__name__}: {str(exc)[:200]}", extra
         except BaseException:
             writer.abort()
             raise
-        return task, output_path, rows, None
+        return task, output_path, rows, None, extra
 
     start_time = time.time()
     total_rows = 0
@@ -460,7 +538,7 @@ def run_arctic(args, config, log, values, fields, batch_size, signature, manifes
 
     def account(result):
         nonlocal total_rows
-        task, output_path, rows, error = result
+        task, output_path, rows, error, extra = result
         created = outputs_of(output_path) if rows and not error else []
         created_files.extend(created)
         total_rows += rows
@@ -470,6 +548,7 @@ def run_arctic(args, config, log, values, fields, batch_size, signature, manifes
             "rows": rows,
             "outputs": [os.path.relpath(p, args.output_dir).replace(os.sep, '/') for p in created],
             "signature": signature,
+            **extra,
         }
         if error:
             record["error"] = error
