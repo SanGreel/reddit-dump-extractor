@@ -13,6 +13,8 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 import requests
 
+from reddit_filter_utils import field_matches
+
 DEFAULT_API = "https://arctic-shift.photon-reddit.com"
 USER_AGENT = "reddit-dump-extractor (+https://github.com/SanGreel/reddit-dump-extractor)"
 
@@ -72,6 +74,25 @@ def choose_slot_minutes(month_count: int, month_minutes: int, slot_target: int) 
     ideal = month_minutes * slot_target / month_count
     fitting = [m for m in NICE_MINUTES if m <= ideal]
     return fitting[-1] if fitting else NICE_MINUTES[0]
+
+
+def download_month(client: "ArcticClient", endpoint: str, field: str, values, typed: List[str], ym: str,
+                   writer, fields: Optional[List[str]] = None) -> int:
+    """Fetch month ym for each value in typed (as typed in --value) and add the records to writer.
+
+    Records are checked with the same rule as for dumps (field_matches against the
+    lowercase values), so both sources keep the same records. With fields, only those
+    fields (and the filter field) are requested. Returns the number of records added.
+    """
+    start, end = month_bounds(ym)
+    api_fields = list(dict.fromkeys([*fields, field])) if fields else None
+    added = 0
+    for value in typed:
+        for record in client.fetch_range(endpoint, field, value, start, end, api_fields):
+            if field_matches(record, field, values, False):
+                writer.add(record)
+                added += 1
+    return added
 
 
 class Stop(Exception):
@@ -257,20 +278,23 @@ class ArcticClient:
             out[datetime.fromtimestamp(t + 2 * 86400, timezone.utc).strftime("%Y-%m")] = to_int(b.get("value")) or 0
         return out
 
-    def exact_count(self, endpoint: str, field: str, value: str, a: int, b: int) -> int:
-        """Exact number of records with a <= created_utc < b from the aggregate
-        endpoint. Windows that time out (HTTP 422) are split into 4 smaller ones,
-        down to 1 hour; 1-hour windows are retried with waits.
+    def exact_count(self, endpoint: str, field: str, value: str, a: int, b: int, attempts: int = 4) -> int:
+        """Exact number of records with a <= created_utc < b where field == value.
 
-        The API's after and before are both exclusive, so after is x - 1."""
+        Asks the aggregate endpoint for counts grouped by the filter field itself
+        (aggregate=subreddit or author): grouping by created_utc answers every
+        bucket with 0 on the live API (checked December 2026). Windows that time
+        out (HTTP 422) are split into 4 smaller ones, down to 1 hour; 1-hour windows
+        are retried with waits. The API's after and before are both exclusive, so
+        after is x - 1.
+        """
         path = f"/api/{endpoint}/search/aggregate"
-        total, stack, small_fails, wait, freq = 0, [(a, b)], 0, self.retry_delay, "month"
+        total, stack, small_fails, wait = 0, [(a, b)], 0, self.retry_delay
         while stack:
             x, y = stack.pop()
             try:
-                data = self.get(path, {"aggregate": "created_utc", "frequency": freq,
-                                       field: value, "after": x - 1, "before": y},
-                                attempts=4, raise_422=True)
+                data = self.get(path, {"aggregate": field, field: value, "after": x - 1, "before": y},
+                                attempts=attempts, raise_422=True)
             except ServerTimeout:
                 if y - x > 3600:
                     step = -(-(y - x) // 4)
@@ -279,12 +303,12 @@ class ArcticClient:
                 small_fails += 1
                 if small_fails > 20:
                     raise RuntimeError(f"aggregate keeps timing out (HTTP 422) at {x}")
-                freq = "day" if freq == "month" else "month"
                 self.sleep(wait)
                 wait = min(wait * 2, 120)
                 stack.append((x, y))
                 continue
-            total += sum(to_int(r.get("count")) or 0 for r in data)
+            total += sum(to_int(r.get("count")) or 0 for r in data
+                         if str(r.get("key", value)).lower() == value.lower())
         return total
 
     def month_count(self, endpoint: str, field: str, value: str, ym: str) -> int:
@@ -293,10 +317,7 @@ class ArcticClient:
         short pages."""
         start, end = month_bounds(ym)
         try:
-            data = self.get(f"/api/{endpoint}/search/aggregate",
-                            {"aggregate": "created_utc", "frequency": "month",
-                             field: value, "after": start - 1, "before": end}, attempts=2)
-            return sum(to_int(b.get("count")) or 0 for b in data)
+            return self.exact_count(endpoint, field, value, start, end, attempts=2)
         except Stop:
             raise
         except Exception:  # noqa: BLE001

@@ -150,3 +150,18 @@ def test_stop_ends_fetch(fake):
 
     with pytest.raises(ArcticClient.Stop):
         list(client.fetch_range("comments", "subreddit", "AskReddit", START, END))
+
+
+def test_month_count_uses_counts_by_field(fake):
+    fake.records["comments"] = make_records(321, "AskReddit", START, END)
+
+    assert client_for(fake).month_count("comments", "subreddit", "AskReddit", "2020-01") == 321
+
+
+def test_month_count_estimates_when_counts_fail(fake):
+    fake.records["comments"] = make_records(3000, "AskReddit", START, END)
+    fake.failures = [(500, {})] * 2  # month_count tries the count twice
+
+    estimate = client_for(fake).month_count("comments", "subreddit", "AskReddit", "2020-01")
+
+    assert 2000 < estimate < 4500

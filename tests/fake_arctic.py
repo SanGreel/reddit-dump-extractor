@@ -2,7 +2,7 @@
 
 It serves the endpoints reddit_arctic_source uses, from records held in memory:
   /api/comments/search, /api/posts/search            filter by subreddit or author
-  /api/comments/search/aggregate, /api/posts/...     counts per month or day
+  /api/comments/search/aggregate, /api/posts/...     counts per subreddit or author
   /api/time_series                                   precomputed monthly counts
 """
 import calendar
@@ -113,7 +113,7 @@ class FakeArctic:
         if parts[2:] == ["search"]:
             return self.search(kind, params)
         if parts[2:] == ["search", "aggregate"]:
-            return 200, {"data": self.aggregate(kind, params)}
+            return self.aggregate(kind, params)
         return 404, {"error": "not found"}
 
     def search(self, kind, params):
@@ -132,14 +132,19 @@ class FakeArctic:
         return 200, {"data": page}
 
     def aggregate(self, kind, params):
+        """Counts per value of the aggregate field, as strings like the real API.
+
+        Aggregating by created_utc is refused: on the real API (December 2026) it
+        answers every bucket with a count of 0, so the client must not rely on it.
+        """
+        field = params.get("aggregate")
+        if field not in ("subreddit", "author"):
+            return 400, {"error": f"aggregate by {field} not supported by the fake"}
         counts = {}
         for r in self.matching(kind, params):
-            if params.get("frequency") == "day":
-                bucket = r["created_utc"] - r["created_utc"] % 86400
-            else:
-                bucket = month_start(r["created_utc"])
-            counts[bucket] = counts.get(bucket, 0) + 1
-        return [{"created_utc": b, "count": n} for b, n in sorted(counts.items())]
+            key = str(r.get(field, "")).lower()
+            counts[key] = counts.get(key, 0) + 1
+        return 200, {"data": [{"key": k, "count": str(n)} for k, n in sorted(counts.items())]}
 
     def time_series(self, params):
         _, sub, kind, _ = params["key"].split("/")

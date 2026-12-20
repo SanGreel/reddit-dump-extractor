@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import json
 import logging
 import logging.handlers
@@ -7,6 +8,7 @@ import os
 import sys
 import time
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Union, List, Set, Tuple, Optional
 
 import pandas as pd
@@ -328,14 +330,66 @@ def add_python_method_arguments(parser):
         action='store_true',
         default=False
     )
+    arctic = parser.add_argument_group(
+        "Arctic Shift API (no dump files needed)",
+        "Download months from https://arctic-shift.photon-reddit.com instead of reading .zst files. "
+        "Output files are named like the dumps: RC_2020-01 (comments), RS_2020-01 (submissions).")
+    arctic.add_argument(
+        "--source",
+        help="Where records come from: dumps (.zst files in the input folder, default) or arctic (the API)",
+        choices=['dumps', 'arctic'],
+        default='dumps'
+    )
+    arctic.add_argument("--start", help="First month to download, e.g. 2020-01 (needed for --source arctic)")
+    arctic.add_argument("--end", help="Last month to download (default: last full month)")
+    arctic.add_argument(
+        "--kind",
+        help="What to download: comments, submissions or both (default: both)",
+        choices=['comments', 'submissions', 'both']
+    )
+    arctic.add_argument(
+        "--min_interval",
+        type=float,
+        help="Minimum seconds between API requests, over all workers (default: 0.5, i.e. 2 requests/s)"
+    )
+    arctic.add_argument("--api_url", help=argparse.SUPPRESS)
+    arctic.add_argument("--retry_delay", type=float, default=5.0, help=argparse.SUPPRESS)
+
+
+# Options that only mean something with --source arctic
+ARCTIC_ONLY_OPTIONS = ("start", "end", "kind", "min_interval")
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 def parse_python_arguments():
     parser = build_parser(input_optional=True)
     add_python_method_arguments(parser)
     args = parser.parse_args()
-    if args.input is None and not args.status:
-        parser.error("the following arguments are required: input")
+    if args.source == 'arctic':
+        from reddit_arctic_source import DEFAULT_API, FILTER_FIELDS, last_full_month
+        if args.input is not None:
+            parser.error("--source arctic downloads from the API; leave out the input folder")
+        if args.field not in FILTER_FIELDS:
+            parser.error("--source arctic can filter by subreddit or author only")
+        if args.regex:
+            parser.error("--source arctic does not support --regex")
+        if not args.start:
+            parser.error("--source arctic needs --start (first month, e.g. 2020-01)")
+        args.end = args.end or last_full_month()
+        for name in ("start", "end"):
+            if not _MONTH_RE.match(getattr(args, name)):
+                parser.error(f"--{name} must be a month like 2020-01")
+        if args.start > args.end:
+            parser.error("--start is after --end")
+        args.kind = args.kind or 'both'
+        args.min_interval = 0.5 if args.min_interval is None else args.min_interval
+        args.api_url = args.api_url or DEFAULT_API
+    else:
+        for name in ARCTIC_ONLY_OPTIONS:
+            if getattr(args, name) is not None:
+                parser.error(f"--{name} needs --source arctic")
+        if args.input is None and not args.status:
+            parser.error("the following arguments are required: input")
     if args.partition_by_value:
         if args.regex:
             parser.error("--partition_by_value needs exact values, not --regex")
@@ -343,6 +397,115 @@ def parse_python_arguments():
             if v in ('.', '..') or _UNSAFE_FOLDER_CHARS & set(v):
                 parser.error(f"--partition_by_value: value {v!r} cannot be used as a folder name")
     return args
+
+
+def run_arctic(args, config, log, values, fields, batch_size, signature, manifest):
+    """--source arctic: download each month from the Arctic Shift API into files named like the dumps."""
+    from reddit_arctic_source import ArcticClient, KINDS, Stop, download_month, month_list
+
+    typed = typed_values(args.value)
+    partition = typed if args.partition_by_value else None
+    kinds = ['comments', 'submissions'] if args.kind == 'both' else [args.kind]
+    jobs = []
+    for kind in kinds:
+        endpoint, prefix = KINDS[kind]
+        for ym in month_list(args.start, args.end):
+            output_path = generate_output_path(f"{prefix}_{ym}.zst", args.output_dir, args.format, config)
+            jobs.append((f"arctic:{kind}:{ym}", endpoint, ym, output_path))
+    if not args.redo:
+        done = {job for job in jobs if is_done(manifest.get(job[0]), signature, args.output_dir)}
+        if done:
+            log.info(f"Skipping {len(done)} month(s) already done (use --redo to download them again)")
+            jobs = [job for job in jobs if job not in done]
+    if not jobs:
+        log.info("Nothing left to do.")
+        return
+
+    client = ArcticClient(args.api_url, args.min_interval, log, args.retry_delay)
+    workers = max(1, min(args.workers, len(jobs)))
+    rate = f"{1 / args.min_interval:.1f}" if args.min_interval else "unlimited"
+    log.info(f"{len(jobs)} month(s) to download (workers: {workers}, at most {rate} requests/s)")
+
+    def outputs_of(output_path):
+        if partition:
+            paths = [partition_output_path(output_path, args.field, v) for v in partition.values()]
+        else:
+            paths = [output_path]
+        return [p for p in paths if os.path.exists(p)]
+
+    def run_job(job):
+        """Runs in a worker thread. Returns (task, output_path, rows, error) or None when stopping."""
+        task, endpoint, ym, output_path = job
+        if partition:
+            writer = PartitionedWriter(output_path, args.field, partition, args.format, config, fields, batch_size)
+        else:
+            writer = OutputWriter(output_path, args.format, config, fields, batch_size)
+        try:
+            rows = download_month(client, endpoint, args.field, values, list(typed.values()), ym, writer, fields)
+            writer.close()
+        except Stop:
+            writer.abort()
+            return None
+        except Exception as exc:  # the month is retried on the next run
+            writer.abort()
+            return task, output_path, 0, f"{type(exc).__name__}: {str(exc)[:200]}"
+        except BaseException:
+            writer.abort()
+            raise
+        return task, output_path, rows, None
+
+    start_time = time.time()
+    total_rows = 0
+    created_files, failed_tasks = [], []
+
+    def account(result):
+        nonlocal total_rows
+        task, output_path, rows, error = result
+        created = outputs_of(output_path) if rows and not error else []
+        created_files.extend(created)
+        total_rows += rows
+        record = {
+            "task": task,
+            "status": "failed" if error else "ok",
+            "rows": rows,
+            "outputs": [os.path.relpath(p, args.output_dir).replace(os.sep, '/') for p in created],
+            "signature": signature,
+        }
+        if error:
+            record["error"] = error
+            failed_tasks.append(task)
+            log.error(f"✗ Failed {task}: {error}")
+        else:
+            log.info(f"✓ Completed {task}: {rows:,} records"
+                     + (f" -> {', '.join(created)}" if created else " (no output file created)"))
+        append_manifest(args.output_dir, record)
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        for future in as_completed([pool.submit(run_job, job) for job in jobs]):
+            result = future.result()
+            if result is not None:
+                account(result)
+    except KeyboardInterrupt:
+        client.stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        log.warning("Interrupted. Finished months are kept; run the same command again to continue.")
+        sys.exit(1)
+    pool.shutdown(wait=True)
+
+    log.info("=" * 80)
+    log.info("Download Complete!")
+    log.info("=" * 80)
+    log.info(f"Months done: {len(jobs) - len(failed_tasks)} of {len(jobs)}")
+    log.info(f"Total records: {total_rows:,}")
+    log.info(f"API requests: {client.requests:,}")
+    log.info(f"Elapsed time: {time.time() - start_time:.1f} seconds")
+    log.info(f"Output files created: {len(created_files)}")
+    if failed_tasks:
+        log.error(f"{len(failed_tasks)} month(s) failed; run the same command again to retry them:")
+        for task in failed_tasks:
+            log.error(f"  {task}")
+        sys.exit(1)
 
 
 def main():
@@ -361,14 +524,17 @@ def main():
     log.info("=" * 80)
     log.info("Method 2 (Python zstandard) - Reddit Dump Filter")
     log.info("=" * 80)
-    log.info(f"Input directory: {args.input}")
+    if args.source == 'arctic':
+        log.info(f"Source: Arctic Shift API ({args.api_url}), {args.kind}, {args.start} to {args.end}")
+    else:
+        log.info(f"Input directory: {args.input}")
     log.info(f"Output directory: {args.output_dir}")
     log.info(f"Output format: {args.format}")
     log.info(f"Field: {args.field} | Value: {args.value} | Regex: {args.regex}")
     if fields:
         log.info(f"Fields ({len(fields)}, streaming, batch {batch_size:,}): {', '.join(fields)}")
     if args.workers > 1:
-        log.info(f"Workers: {args.workers} files in parallel")
+        log.info(f"Workers: {args.workers} in parallel")
     log.info("=" * 80)
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -377,6 +543,10 @@ def main():
         log.info(f"Removed {removed} leftover temporary file(s) from an interrupted run")
     signature = filter_signature(args, fields)
     manifest = read_manifest(args.output_dir)
+
+    if args.source == 'arctic':
+        run_arctic(args, config, log, load_filter_values(args, log), fields, batch_size, signature, manifest)
+        return
 
     memory_monitor = MemoryMonitor()
     file_reader = FileReader(config)

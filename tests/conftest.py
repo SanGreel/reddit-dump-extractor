@@ -117,3 +117,17 @@ def run_filter(script, input_dir, output_dir, config_path, *args, env=None):
 
 def read_parquet_output(output_dir, name="RC_2020-01"):
     return pd.read_parquet(Path(output_dir) / f"{name}.parquet")
+
+
+@pytest.fixture
+def fake_arctic():
+    """A local fake of the Arctic Shift API (tests/fake_arctic.py)."""
+    from fake_arctic import FakeArctic
+    with FakeArctic() as server:
+        yield server
+
+
+def run_arctic(fake, output_dir, config_path, *args):
+    """Run the Python method with --source arctic against the fake API, without waits."""
+    return run_filter(PYTHON_SCRIPT, None, output_dir, config_path, "--source", "arctic",
+                      "--api_url", fake.url, "--min_interval", "0", "--retry_delay", "0", *args)
