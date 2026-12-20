@@ -1,0 +1,317 @@
+"""Download Reddit comments and posts from the Arctic Shift API.
+
+Used by `reddit_zst_filter_zstandard.py --source arctic`, for those who don't
+have the monthly dump torrents. API: https://arctic-shift.photon-reddit.com
+"""
+import calendar
+import hashlib
+import logging
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Dict, Iterator, List, Optional, Tuple
+
+import requests
+
+DEFAULT_API = "https://arctic-shift.photon-reddit.com"
+USER_AGENT = "reddit-dump-extractor (+https://github.com/SanGreel/reddit-dump-extractor)"
+
+# CLI kind -> (API endpoint, file name prefix as in the dumps)
+KINDS = {"comments": ("comments", "RC"), "submissions": ("posts", "RS")}
+
+# Fields the API can filter on
+FILTER_FIELDS = ("subreddit", "author")
+
+MIN_PAGE = 100  # limit=auto returns >= 100 rows unless the range is exhausted
+NICE_MINUTES = [1, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720,
+                1440, 2880, 4320, 10080]
+
+
+def to_int(v) -> Optional[int]:
+    if v is None or v == "":
+        return None
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def month_bounds(ym: str) -> Tuple[int, int]:
+    """Unix times of the first second of month ym and of the next month."""
+    y, m = map(int, ym.split("-"))
+    start = int(datetime(y, m, 1, tzinfo=timezone.utc).timestamp())
+    end = start + calendar.monthrange(y, m)[1] * 86400
+    return start, end
+
+
+def month_list(start: str, end: str) -> List[str]:
+    y, m = map(int, start.split("-"))
+    ey, em = map(int, end.split("-"))
+    out = []
+    while (y, m) <= (ey, em):
+        out.append(f"{y}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def last_full_month() -> str:
+    now = datetime.now(timezone.utc)
+    y, m = (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
+    return f"{y}-{m:02d}"
+
+
+def slot_order(seed: str, value: str, ym: str, n_slots: int) -> List[int]:
+    """Fixed pseudo-random order of slot numbers (the same on every computer)."""
+    key = lambda i: hashlib.sha256(f"{seed}|{value.lower()}|{ym}|{i}".encode()).hexdigest()  # noqa: E731
+    return sorted(range(n_slots), key=key)
+
+
+def choose_slot_minutes(month_count: int, month_minutes: int, slot_target: int) -> int:
+    if month_count <= 0:
+        return month_minutes
+    ideal = month_minutes * slot_target / month_count
+    fitting = [m for m in NICE_MINUTES if m <= ideal]
+    return fitting[-1] if fitting else NICE_MINUTES[0]
+
+
+class Stop(Exception):
+    """The run is stopping (Ctrl+C): end the current request loop."""
+
+
+class ServerTimeout(Exception):
+    """HTTP 422 from Arctic Shift: the server gave up on a (too heavy) query."""
+
+
+class ArcticClient:
+    """Polite API client: shared rate limit, retries with back-off, 429 handling.
+
+    One client can be shared by several threads; min_interval is the minimum
+    time between two requests across all of them.
+    """
+
+    Stop = Stop
+
+    def __init__(self, base_url: str, min_interval: float, log: logging.Logger, retry_delay: float = 5.0):
+        self.base = base_url.rstrip("/")
+        self.min_interval = min_interval
+        self.log = log
+        self.retry_delay = retry_delay
+        self.lock = threading.Lock()
+        self.next_time = 0.0
+        self.local = threading.local()
+        self.requests = 0
+        self.stop = threading.Event()
+        self.no_fields = set()  # endpoints that rejected the fields= parameter
+
+    def session(self) -> requests.Session:
+        if not hasattr(self.local, "s"):
+            self.local.s = requests.Session()
+            self.local.s.headers["User-Agent"] = USER_AGENT
+        return self.local.s
+
+    def _wait_turn(self):
+        with self.lock:
+            now = time.time()
+            wait = self.next_time - now
+            self.next_time = max(now, self.next_time) + self.min_interval
+        if wait > 0:
+            self.sleep(wait)
+
+    def sleep(self, seconds: float):
+        if self.stop.wait(seconds):
+            raise Stop()
+
+    def get(self, path: str, params: dict, attempts: int = 8, raise_422: bool = False) -> list:
+        if path in self.no_fields:
+            params = {k: v for k, v in params.items() if k != "fields"}
+        delay = self.retry_delay
+        for attempt in range(1, attempts + 1):
+            if self.stop.is_set():
+                raise Stop()
+            self._wait_turn()
+            try:
+                r = self.session().get(self.base + path, params=params, timeout=90)
+                self.requests += 1
+                if r.status_code == 429:
+                    reset = to_int(r.headers.get("X-RateLimit-Reset"))
+                    reset = 60 if reset is None else reset
+                    self.log.warning(f"Arctic Shift: rate limited, waiting {reset}s")
+                    with self.lock:
+                        self.next_time = max(self.next_time, time.time() + reset + 1)
+                    continue
+                if r.status_code == 422 and raise_422:
+                    raise ServerTimeout()
+                if r.status_code == 400 and "fields" in params:
+                    self.no_fields.add(path)
+                    self.log.warning(f"Arctic Shift rejected 'fields' on {path}; requesting full records")
+                    params = {k: v for k, v in params.items() if k != "fields"}
+                    continue
+                r.raise_for_status()
+                js = r.json()
+                if js.get("error"):
+                    raise RuntimeError(f"API error: {js['error']}")
+                return js.get("data") or []
+            except (requests.RequestException, ValueError, RuntimeError) as exc:
+                if attempt == attempts:
+                    raise
+                self.log.warning(f"Arctic Shift request failed ({type(exc).__name__}: {str(exc)[:120]}), "
+                                 f"retry {attempt}/{attempts - 1} in {delay}s")
+                self.sleep(delay)
+                delay = min(delay * 2, 300)
+        raise RuntimeError(f"Arctic Shift: no answer from {path} after {attempts} attempts")
+
+    def fetch_range(self, endpoint: str, field: str, value: str, start: int, end: int,
+                    fields: Optional[List[str]] = None) -> Iterator[dict]:
+        """Yield every record with start <= created_utc < end where field == value, oldest first.
+
+        endpoint is "comments" or "posts"; field is "subreddit" or "author".
+        With fields, only those keys are requested and yielded (id and created_utc
+        are requested too, for paging).
+
+        Arctic Shift answers HTTP 422 when a query takes it too long. Then the same
+        request tends to fail again, while a lighter one succeeds. So on a 422 the
+        query window is made smaller (down to 1 minute) and the page size switches
+        between "auto" and 100; after successes the window grows back. Only if even
+        the smallest queries keep failing for ~25 minutes does the month fail.
+        """
+        path = f"/api/{endpoint}/search"
+        params = {field: value, "sort": "asc"}
+        if fields:
+            params["fields"] = ",".join(dict.fromkeys(["id", "created_utc", *fields]))
+        full_span = end - start + 1
+        cursor, last_ts, boundary_ids, stuck = start - 1, None, set(), 0
+        span, limit, timeouts, wait = full_span, "auto", 0, self.retry_delay
+        while True:
+            hi = min(end, cursor + span)  # query window (cursor, hi]
+            try:
+                page = self.get(path, {**params, "after": cursor, "before": hi + 1, "limit": limit},
+                                raise_422=True)
+            except ServerTimeout:
+                timeouts += 1
+                limit = "100" if limit == "auto" else "auto"
+                if span > 60:
+                    span = max(60, span // 4)  # lighter query, try again at once
+                    continue
+                if timeouts >= 30:
+                    raise RuntimeError(f"server keeps timing out (HTTP 422) at {cursor} even for "
+                                       f"1-minute queries")
+                if timeouts in (6, 15, 25):
+                    self.log.warning(f"{field}={value}: server timeouts (HTTP 422), still retrying "
+                                     f"with small queries, waiting {wait:.0f}s")
+                self.sleep(wait)
+                wait = min(wait * 2, 120)
+                continue
+            timeouts, wait = 0, self.retry_delay
+            new = 0
+            for d in page:
+                ts = to_int(d.get("created_utc"))
+                if ts is None or ts < start or ts >= end:
+                    continue
+                if last_ts is not None and (ts < last_ts or (ts == last_ts and d.get("id") in boundary_ids)):
+                    continue  # already yielded
+                if ts != last_ts:
+                    last_ts, boundary_ids = ts, set()
+                boundary_ids.add(d.get("id"))
+                new += 1
+                yield {k: d[k] for k in fields if k in d} if fields else d
+            if len(page) < MIN_PAGE:  # this window is exhausted
+                if hi >= end:
+                    return
+                cursor = hi
+                span = min(full_span, span * 2)  # things work: grow the window again
+                stuck = 0
+                continue
+            page_last = max(to_int(d.get("created_utc")) or 0 for d in page)
+            if page_last >= end:
+                return
+            if new == 0:
+                # a page full of already-seen records from one second: "auto" pages vary in
+                # size, so ask again a few times for a bigger page before stepping over it
+                stuck += 1
+                if stuck <= 5:
+                    limit = "auto"
+                    continue
+                self.log.warning(f"{field}={value}: more records in one second than one page holds "
+                                 f"at {page_last}; some may be skipped")
+                cursor, stuck = max(cursor + 1, page_last), 0
+                if cursor >= end:
+                    return
+            else:
+                stuck = 0
+                cursor = page_last - 1  # re-read the last second (dedup above)
+
+    def time_series_counts(self, endpoint: str, value: str, start_ym: str, end_ym: str) -> Dict[str, int]:
+        """{YYYY-MM: count} of a subreddit's comments or posts from the API's precomputed
+        monthly statistics (fast; available from 2018 on)."""
+        s, _ = month_bounds(start_ym)
+        _, e = month_bounds(end_ym)
+        data = self.get("/api/time_series", {"key": f"r/{value}/{endpoint}/count",
+                                              "precision": "month", "after": s, "before": e},
+                        attempts=3)
+        out = {}
+        for b in data:
+            t = to_int(b.get("date"))
+            if t is None:
+                continue
+            t = t / 1000 if t > 1e11 else t
+            out[datetime.fromtimestamp(t + 2 * 86400, timezone.utc).strftime("%Y-%m")] = to_int(b.get("value")) or 0
+        return out
+
+    def exact_count(self, endpoint: str, field: str, value: str, a: int, b: int) -> int:
+        """Exact number of records with a <= created_utc < b from the aggregate
+        endpoint. Windows that time out (HTTP 422) are split into 4 smaller ones,
+        down to 1 hour; 1-hour windows are retried with waits.
+
+        The API's after and before are both exclusive, so after is x - 1."""
+        path = f"/api/{endpoint}/search/aggregate"
+        total, stack, small_fails, wait, freq = 0, [(a, b)], 0, self.retry_delay, "month"
+        while stack:
+            x, y = stack.pop()
+            try:
+                data = self.get(path, {"aggregate": "created_utc", "frequency": freq,
+                                       field: value, "after": x - 1, "before": y},
+                                attempts=4, raise_422=True)
+            except ServerTimeout:
+                if y - x > 3600:
+                    step = -(-(y - x) // 4)
+                    stack.extend((z, min(z + step, y)) for z in range(x, y, step))
+                    continue
+                small_fails += 1
+                if small_fails > 20:
+                    raise RuntimeError(f"aggregate keeps timing out (HTTP 422) at {x}")
+                freq = "day" if freq == "month" else "month"
+                self.sleep(wait)
+                wait = min(wait * 2, 120)
+                stack.append((x, y))
+                continue
+            total += sum(to_int(r.get("count")) or 0 for r in data)
+        return total
+
+    def month_count(self, endpoint: str, field: str, value: str, ym: str) -> int:
+        """Approximate number of records in one month (only used to choose the sample
+        slot length). Tries the aggregate endpoint, then estimates the rate from three
+        short pages."""
+        start, end = month_bounds(ym)
+        try:
+            data = self.get(f"/api/{endpoint}/search/aggregate",
+                            {"aggregate": "created_utc", "frequency": "month",
+                             field: value, "after": start - 1, "before": end}, attempts=2)
+            return sum(to_int(b.get("count")) or 0 for b in data)
+        except Stop:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        # fixed page size (not "auto", whose size varies with server load) so the estimate,
+        # and therefore the slot length, is the same every time it is computed
+        rates = []
+        for k in range(3):
+            p0 = start + (end - start) * k // 3
+            page = self.get(f"/api/{endpoint}/search",
+                            {field: value, "after": p0 - 1, "before": end, "limit": 100,
+                             "sort": "asc", "fields": "id,created_utc"})
+            times = [t for t in (to_int(d.get("created_utc")) for d in page) if t is not None and t < end]
+            if len(times) >= MIN_PAGE:
+                rates.append(len(times) / max(1, max(times) - p0))
+            else:
+                rates.append(len(times) / max(1, end - p0))
+        return int(sum(rates) / len(rates) * (end - start))
