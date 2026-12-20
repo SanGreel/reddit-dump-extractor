@@ -364,12 +364,18 @@ def add_python_method_arguments(parser):
         help="With --sample: batch number (default: 1). Batch 2 is another sample of the same size "
              "that never overlaps batch 1, and so on")
     arctic.add_argument("--seed", help="With --sample: seed of the random order (default: reddit-dump-extractor-v1)")
+    arctic.add_argument(
+        "--totals",
+        help="Only count records per value, month and kind into _monthly_totals.csv; download nothing",
+        action='store_true',
+        default=None
+    )
     arctic.add_argument("--api_url", help=argparse.SUPPRESS)
     arctic.add_argument("--retry_delay", type=float, default=5.0, help=argparse.SUPPRESS)
 
 
 # Options that only mean something with --source arctic
-ARCTIC_ONLY_OPTIONS = ("start", "end", "kind", "min_interval", "sample", "batch", "seed")
+ARCTIC_ONLY_OPTIONS = ("start", "end", "kind", "min_interval", "sample", "batch", "seed", "totals")
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
@@ -394,6 +400,8 @@ def parse_python_arguments():
         if args.start > args.end:
             parser.error("--start is after --end")
         args.kind = args.kind or 'both'
+        if args.totals and args.sample is not None:
+            parser.error("--totals only counts; leave out --sample")
         if args.sample is None:
             for name in ("batch", "seed"):
                 if getattr(args, name) is not None:
@@ -425,11 +433,25 @@ def parse_python_arguments():
 def run_arctic(args, config, log, values, fields, batch_size, signature, manifest):
     """--source arctic: download each month from the Arctic Shift API into files named like the dumps."""
     from reddit_arctic_source import (
-        ArcticClient, KINDS, SLOT_TARGETS, SamplePlan, Stop, download_month, month_bounds, month_list,
-        sample_month,
+        ArcticClient, KINDS, SLOT_TARGETS, TOTALS_NAME, SamplePlan, Stop, count_totals, download_month,
+        month_bounds, month_list, sample_month,
     )
 
     typed = typed_values(args.value)
+    if args.totals:
+        client = ArcticClient(args.api_url, args.min_interval, log, args.retry_delay)
+        path = os.path.join(args.output_dir, TOTALS_NAME)
+        kinds = ['comments', 'submissions'] if args.kind == 'both' else [args.kind]
+        failed = count_totals(client, args.field, list(typed.values()), month_list(args.start, args.end),
+                              kinds, path, log)
+        log.info(f"Monthly totals: {path} ({client.requests:,} API requests)")
+        if failed:
+            log.error(f"{len(failed)} month(s) could not be counted; run the same command again to retry:")
+            for entry in failed:
+                log.error(f"  {entry}")
+            sys.exit(1)
+        return
+
     partition = typed if args.partition_by_value else None
     kinds = ['comments', 'submissions'] if args.kind == 'both' else [args.kind]
     suffix = f"_sample_b{args.batch}" if args.sample else ""

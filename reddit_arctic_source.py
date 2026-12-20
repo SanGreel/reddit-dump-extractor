@@ -4,6 +4,7 @@ Used by `reddit_zst_filter_zstandard.py --source arctic`, for those who don't
 have the monthly dump torrents. API: https://arctic-shift.photon-reddit.com
 """
 import calendar
+import csv
 import hashlib
 import json
 import logging
@@ -99,6 +100,77 @@ def download_month(client: "ArcticClient", endpoint: str, field: str, values, ty
                 writer.add(record)
                 added += 1
     return added
+
+
+TOTALS_NAME = "_monthly_totals.csv"
+TOTALS_COLUMNS = ["value", "month", "comments_total", "comments_source",
+                  "submissions_total", "submissions_source"]
+
+
+def read_totals(path: str) -> Dict[Tuple[str, str], dict]:
+    """Rows of the totals file keyed by (value in lowercase, month)."""
+    totals = {}
+    if os.path.exists(path):
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                totals[(row["value"].lower(), row["month"])] = row
+    return totals
+
+
+def write_totals(path: str, totals: Dict[Tuple[str, str], dict]):
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=TOTALS_COLUMNS, restval="")
+        writer.writeheader()
+        for key in sorted(totals):
+            writer.writerow(totals[key])
+    os.replace(tmp, path)
+
+
+def count_totals(client: "ArcticClient", field: str, typed: List[str], months: List[str], kinds: List[str],
+                 path: str, log: logging.Logger) -> List[str]:
+    """Count records per value, month and kind into the totals CSV at path.
+
+    Uses the API's precomputed monthly statistics where it has them (subreddits,
+    from 2018 on), else exact counts. Months already in the file are not counted
+    again. Returns the "value|kind|month" entries that could not be counted.
+    """
+    totals = read_totals(path)
+    failed = []
+    for kind in kinds:
+        endpoint = KINDS[kind][0]
+        for value in typed:
+            missing = [ym for ym in months
+                       if totals.get((value.lower(), ym), {}).get(f"{kind}_total") in (None, "")]
+            if not missing:
+                continue
+            statistics = {}
+            if field == "subreddit":
+                try:
+                    statistics = client.time_series_counts(endpoint, value, missing[0], missing[-1])
+                except Stop:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - fall back to exact counts
+                    log.warning(f"Monthly statistics for {value} {kind} not available ({type(exc).__name__})")
+            for ym in missing:
+                try:
+                    if ym in statistics:
+                        count, source = statistics[ym], "statistics"
+                    else:
+                        a, b = month_bounds(ym)
+                        count, source = client.exact_count(endpoint, field, value, a, b), "exact_count"
+                except Stop:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - counted again on the next run
+                    failed.append(f"{value}|{kind}|{ym}")
+                    log.error(f"Could not count {value}|{kind}|{ym}: {type(exc).__name__}: {str(exc)[:200]}")
+                    continue
+                row = totals.setdefault((value.lower(), ym), {"value": value, "month": ym})
+                row[f"{kind}_total"] = count
+                row[f"{kind}_source"] = source
+            write_totals(path, totals)
+            log.info(f"Counted {kind} of {field}={value}: {len(missing)} month(s)")
+    return failed
 
 
 class SamplePlan:
