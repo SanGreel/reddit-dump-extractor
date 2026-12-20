@@ -304,6 +304,8 @@ python reddit_zst_filter_zstandard.py /path/to/dumps --value ukraine   # does on
   files still need a run, then exits.
 - Temporary `*.tmp` files left by a killed run are removed at the start of the next run.
 - Run one command per `--output_dir` at a time; give parallel runs their own folders.
+- Code that reads every file in `--output_dir` should skip names that start with `_`
+  (`_manifest.jsonl`, and for `--source arctic` `_sample_plan_*.json` and `_monthly_totals.csv`).
 
 Resume is in the Python method only; the jq method always processes every file.
 
@@ -352,7 +354,7 @@ python reddit_zst_filter_zstandard.py --source arctic \
 |--------|-------------|---------|
 | `--source arctic` | Download from the API | `dumps` |
 | `--start` | First month, e.g. `2020-01` | required |
-| `--end` | Last month | last full month |
+| `--end` | Last month (a finished one) | last full month |
 | `--kind` | `comments`, `submissions` or `both` | `both` |
 | `--min_interval` | Minimum seconds between requests, over all workers | `0.5` (2 requests/s) |
 | `--sample N` | Download a reproducible random sample of about N records per value and month | whole months |
