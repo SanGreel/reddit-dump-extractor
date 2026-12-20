@@ -397,6 +397,9 @@ def parse_python_arguments():
         for name in ("start", "end"):
             if not _MONTH_RE.match(getattr(args, name)):
                 parser.error(f"--{name} must be a month like 2020-01")
+        if args.end > last_full_month():
+            # it would be recorded as done with only part of its records
+            parser.error(f"--end {args.end} is not over yet; the last full month is {last_full_month()}")
         if args.start > args.end:
             parser.error("--start is after --end")
         args.kind = args.kind or 'both'

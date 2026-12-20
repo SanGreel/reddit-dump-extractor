@@ -187,3 +187,17 @@ def test_start_needs_source_arctic(dump_dir, tmp_path, config_path):
     result = run_filter(PYTHON_SCRIPT, dump_dir, tmp_path / "out", config_path, *JAN)
     assert result.returncode == 2
     assert "--start needs --source arctic" in result.stderr
+
+
+def test_end_month_that_is_not_over_is_refused(fake_arctic, tmp_path, config_path):
+    """A month still in progress would be recorded as done with only part of its records."""
+    from reddit_arctic_source import last_full_month
+    y, m = map(int, last_full_month().split("-"))
+    current = f"{y + 1}-01" if m == 12 else f"{y}-{m + 1:02d}"
+
+    result = run_arctic(fake_arctic, tmp_path / "out", config_path,
+                        "--value", "AskReddit", "--start", "2020-01", "--end", current)
+
+    assert result.returncode == 2
+    assert f"--end {current} is not over yet" in result.stderr
+    assert fake_arctic.log == []
