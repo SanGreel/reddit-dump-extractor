@@ -20,6 +20,10 @@ This repository provides **two separate methods** for processing large volumes o
 > in memory (under 1 GB per run on full monthly comment dumps in our runs), so it also
 > covers the limited-RAM case. The shell method is still available if you prefer `jq`.
 
+**No torrent?** `reddit_zst_filter_zstandard.py --source arctic` downloads the same
+records month by month from the [Arctic Shift](https://arctic-shift.photon-reddit.com) API
+and writes the same files. See [No torrent? Download from the Arctic Shift API](#no-torrent-download-from-the-arctic-shift-api).
+
 ---
 
 ## Installation
@@ -78,7 +82,7 @@ python reddit_zst_filter_zstd_jq.py <input_folder> [options]
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--output_dir` | Output directory | `output` |
-| `--format` | Format: `parquet` or `csv` | `csv` |
+| `--format` | Format: `parquet` or `csv` | `output.default_format` in `config.json`, else `csv` |
 | `--field` | Field to filter | `subreddit` |
 | `--value` | Values (comma-separated) | `ukraine` |
 | `--regex` | Enable regex patterns | `false` |
@@ -159,16 +163,20 @@ python reddit_zst_filter_zstandard.py <input_folder> [options]
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--output_dir` | Output directory | `output` |
-| `--format` | Format: `parquet` or `csv` | `csv` |
+| `--format` | Format: `parquet` or `csv` | `output.default_format` in `config.json`, else `csv` |
 | `--field` | Field to filter | `subreddit` |
 | `--value` | Values (comma-separated) | `ukraine` |
 | `--regex` | Enable regex patterns | `false` |
 | `--file_filter` | Regex for filenames | `^RC_\|^RS_` |
 | `--config` | Path to config.json | `config.json` |
-| `--fields` | Keep only these fields: comma list or preset from `config.json` (`submissions`, `comments`). With CSV, output is written in batches | all fields |
+| `--fields` | Keep only these fields: comma list or preset from `config.json` (`submissions`, `comments`). Output is then written in batches (CSV and Parquet) | all fields |
 | `--batch_size` | Records per write when `--fields` is set | `100000` |
 | `--no_prefilter` | Parse JSON of every line (original behaviour) | `false` |
-| `--workers` | Process this many `.zst` files in parallel, one process per file | `1` |
+| `--workers` | Process this many `.zst` files (or, with `--source arctic`, months) in parallel | `1` |
+| `--redo` | Process files again even if an earlier run into `--output_dir` finished them | `false` |
+| `--status` | Print what earlier runs into `--output_dir` finished, and exit | `false` |
+| `--partition_by_value` | Write each `--value` to its own folder, e.g. `output/subreddit=AskReddit/RC_2020-01.csv` | `false` |
+| `--source` | `dumps` (`.zst` files in the input folder) or `arctic` (the Arctic Shift API, see [below](#no-torrent-download-from-the-arctic-shift-api)) | `dumps` |
 
 ### Faster filtering and flat memory
 
@@ -277,6 +285,121 @@ python reddit_zst_filter_zstandard.py /path/to/dumps \
   --file_filter "^RC_2023-"
 ```
 
+### Re-running a command (resume)
+
+Each finished file is recorded in `_manifest.jsonl` in `--output_dir`, with its row
+count and a fingerprint of the filter (`--field`, `--value`, `--regex`, `--fields`,
+`--format`, ...). Running the same command again skips the files that are already
+done, so an interrupted run over many months continues where it stopped:
+
+```bash
+python reddit_zst_filter_zstandard.py /path/to/dumps --value ukraine   # stopped with Ctrl+C
+python reddit_zst_filter_zstandard.py /path/to/dumps --value ukraine   # does only the rest
+```
+
+- A file is processed again when the filter changed, when its output file was
+  deleted, or when it failed or was cut short last time.
+- `--redo` processes every file again (the behaviour before this option existed).
+- `--status` prints what is done (`ok` / `failed` counts, rows written) and which
+  files still need a run, then exits.
+- Temporary `*.tmp` files left by a killed run are removed at the start of the next run.
+- Run one command per `--output_dir` at a time; give parallel runs their own folders.
+
+Resume is in the Python method only; the jq method always processes every file.
+
+### One folder per value (`--partition_by_value`)
+
+```bash
+python reddit_zst_filter_zstandard.py /path/to/dumps \
+  --value "AskReddit,ukraine" --partition_by_value
+# output/subreddit=AskReddit/RC_2020-01.csv
+# output/subreddit=ukraine/RC_2020-01.csv
+```
+
+Folder names use the values as typed in `--value`. A value with no matches in a
+file gets no file. Needs exact values (not `--regex`).
+
+The files still have the `subreddit` (or `author`) column, so with `--format parquet`
+read one folder, `pd.read_parquet("output/subreddit=AskReddit")`, or all of them with
+`pd.read_parquet("output", partitioning=None)`. Without `partitioning=None` pyarrow
+also takes the column from the folder names and fails on the duplicate.
+
+---
+
+## No torrent? Download from the Arctic Shift API
+
+`reddit_zst_filter_zstandard.py --source arctic` gets the records from the
+[Arctic Shift](https://arctic-shift.photon-reddit.com) API instead of `.zst` files.
+Leave out the input folder and give the months. The output files are named like
+the dumps (`RC_2020-01` for comments, `RS_2020-01` for submissions), with the same
+columns, so the code that reads them does not change.
+
+```bash
+# all comments and submissions of two subreddits, January to June 2020
+python reddit_zst_filter_zstandard.py --source arctic \
+  --value "AskReddit,ukraine" --start 2020-01 --end 2020-06
+
+# only submissions, only some fields, as Parquet
+python reddit_zst_filter_zstandard.py --source arctic \
+  --value ukraine --kind submissions --start 2022-01 --fields submissions --format parquet
+
+# all comments of one author
+python reddit_zst_filter_zstandard.py --source arctic \
+  --field author --value some_user --kind comments --start 2019-01 --end 2019-12
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--source arctic` | Download from the API | `dumps` |
+| `--start` | First month, e.g. `2020-01` | required |
+| `--end` | Last month | last full month |
+| `--kind` | `comments`, `submissions` or `both` | `both` |
+| `--min_interval` | Minimum seconds between requests, over all workers | `0.5` (2 requests/s) |
+| `--sample N` | Download a reproducible random sample of about N records per value and month | whole months |
+| `--batch K` | With `--sample`: the K-th sample, never overlapping batches 1..K-1 | `1` |
+| `--seed` | With `--sample`: seed of the random order | `reddit-dump-extractor-v1` |
+| `--totals` | Only count records per value, month and kind into `_monthly_totals.csv` | off |
+
+- Filters by `subreddit` or `author` only (what the API can search), without `--regex`.
+- `--workers N` downloads N months at once; they share one rate limit, so the API
+  is not asked faster than `--min_interval` allows. Rate limits (HTTP 429) and
+  server errors are retried with waits.
+- A month that fails is not written (no half months) and is listed at the end;
+  run the same command again to get it. Finished months are skipped, as with dumps.
+
+**Samples.** `--sample 1000` cuts each month into short time slots, shuffles them
+with `--seed` and downloads whole slots until it has at least 1,000 records per
+value. Months with fewer records are downloaded whole. Each record gets the
+columns `batch` and `slot_start`. `--batch 2` gives another sample of the same size
+that never overlaps batch 1; all batches together are the whole month.
+
+```bash
+python reddit_zst_filter_zstandard.py --source arctic \
+  --value ukraine --kind comments --start 2022-01 --end 2022-12 --sample 1000
+# later, a second, non-overlapping sample:
+python reddit_zst_filter_zstandard.py --source arctic \
+  --value ukraine --kind comments --start 2022-01 --end 2022-12 --sample 1000 --batch 2
+# output/RC_2022-01_sample_b1.csv, output/RC_2022-01_sample_b2.csv, ...
+```
+
+The slots used by each batch are saved in `_sample_plan_comments.json` /
+`_sample_plan_submissions.json` in `--output_dir`. **Keep these files with the
+data**: a batch is reproducible only with its saved plan, because the number of
+records the API returns for a month can change over time. When a plan exists,
+its seed and sample size win over the command line.
+
+**Totals.** `--totals` downloads nothing; it writes the number of comments and
+submissions per value and month to `_monthly_totals.csv` (columns `value, month,
+comments_total, comments_source, submissions_total, submissions_source`). For
+subreddits it uses the API's precomputed monthly statistics where they exist
+(`statistics`), otherwise an exact count (`exact_count`). Months already in the file
+are not counted again.
+
+```bash
+python reddit_zst_filter_zstandard.py --source arctic \
+  --value "AskReddit,ukraine" --start 2020-01 --end 2020-12 --totals
+```
+
 ---
 
 ## Matching Rules
@@ -308,7 +431,7 @@ Both methods match the same way:
 
 ## Configuration
 
-Both methods use `config.json` for global settings. Example of it you can find in config.json file.
+Both methods use `config.json` for global settings. Example of it you can find in config.json file. `output.default_format` sets the format used when `--format` is not given.
 
 ---
 
@@ -323,7 +446,7 @@ Values are kept as they are in the dump: nulls stay null (an empty cell in CSV),
 
 Each file is written as `<name>.tmp` first and renamed when complete, so a file with the final name is never half-written (for example after Ctrl+C).
 
-If a dump cannot be read to the end (for example a damaged download or a disk read error), the rows read before the error are still written, the file is listed at the end of the log, and the script exits with code 1.
+If a dump cannot be read to the end (for example a damaged or truncated download, or a disk read error), the rows read before the error are still written, the file is logged as `⚠ Partial` and listed at the end of the log, and the script exits with code 1. A truncated `.zst` (one that ends in the middle of a compressed frame) is detected too; before, it was reported as complete. With the Python method such a file is not recorded as done, so the next run tries it again.
 
 ### Logging
 
@@ -341,18 +464,17 @@ Logs are saved to `logs/bot.log` (see `logging.log_file_name` in `config.json`) 
 
 ### When to Use Method 1 (Shell)
 
-✅ You have 2-4GB available RAM  
-✅ Processing files larger than 5GB  
-✅ Experiencing out-of-memory errors with Method 2  
-✅ Need predictable, controlled memory usage  
+✅ You prefer `jq` and Unix tools  
+✅ Need predictable, controlled memory usage without choosing `--fields`  
 ✅ Simple filters (exact match or basic regex)  
 
 ### When to Use Method 2 (Python)
 
-✅ You have 8GB+ available RAM  
-✅ Files smaller than 5GB  
-✅ Need detailed error reporting  
 ✅ Want maximum processing speed  
+✅ Low RAM: with `--fields`, matches are written in batches (under 1 GB per run in our runs)  
+✅ Need detailed error reporting  
+✅ Want to resume interrupted runs, one folder per value, or several files in parallel  
+✅ Have no dump files: `--source arctic` downloads from the Arctic Shift API  
 ✅ Using complex regex patterns  
 
 ---
@@ -410,6 +532,7 @@ gsplit --version | head -1   # macOS
 - zstandard
 - orjson
 - psutil
+- requests (for `--source arctic`)
 
 ### For reddit_zst_filter_zstd_jq
 - `zstd` (zstandard command-line tool)
@@ -427,9 +550,11 @@ See `requirements.txt` for full list.
 ├── reddit_filter_utils.py          # Shared utilities
 ├── reddit_zst_filter_zstd_jq.py    # Method 1 (Shell Pipes)
 ├── reddit_zst_filter_zstandard.py  # Method 2 (Python)
+├── reddit_run_state.py             # Resume: _manifest.jsonl, --redo, --status
+├── reddit_arctic_source.py         # --source arctic: API client, samples, totals
 ├── config.json                     # Configuration
 ├── requirements.txt                # Python dependencies
-├── tests/                          # Tests (pytest) and prefilter / streaming / workers equivalence tests
+├── tests/                          # Tests (pytest, fake Arctic Shift server) and equivalence tests
 ├── benchmarks/compare_with_baseline.py  # Speed & memory vs. a baseline git ref
 └── logs/                           # Processing logs
 ```
@@ -445,7 +570,7 @@ pip install pytest
 python -m pytest
 ```
 
-The tests of the jq method run only where `zstd`, `jq` and GNU `split` are installed (Linux, macOS, WSL) and are skipped elsewhere.
+The tests of the jq method run only where `zstd`, `jq` and GNU `split` are installed (Linux, macOS, WSL) and are skipped elsewhere. The `--source arctic` tests use a small fake API server on `127.0.0.1`, so they need no network.
 
 The prefilter, streaming and `--workers` checks run as a script: `python tests/test_equivalence.py`.
 
