@@ -100,9 +100,12 @@ def dump_dir(tmp_path):
 
 
 def run_filter(script, input_dir, output_dir, config_path, *args, env=None):
-    """Run a filter script the way a user does and return the CompletedProcess."""
+    """Run a filter script the way a user does and return the CompletedProcess.
+
+    input_dir None leaves out the input folder (e.g. for --status or --source arctic).
+    """
     cmd = [
-        sys.executable, str(REPO / script), str(input_dir),
+        sys.executable, str(REPO / script), *([str(input_dir)] if input_dir is not None else []),
         "--output_dir", str(output_dir), "--config", str(config_path), *args,
     ]
     full_env = {**os.environ, "PYTHONUTF8": "1", **(env or {})}

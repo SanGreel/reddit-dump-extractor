@@ -399,13 +399,18 @@ def format_eta(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}"
 
 
-def parse_arguments() -> argparse.Namespace:
+def build_parser(input_optional: bool = False) -> argparse.ArgumentParser:
+    """Options shared by both methods. input_optional: the input folder may be left out."""
     parser = argparse.ArgumentParser(
         description="Filter Reddit dumps and output to Parquet/CSV format",
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
 
-    parser.add_argument("input", help="Input folder to recursively read .zst files from")
+    if input_optional:
+        parser.add_argument("input", nargs="?", default=None,
+                            help="Input folder to recursively read .zst files from")
+    else:
+        parser.add_argument("input", help="Input folder to recursively read .zst files from")
 
     parser.add_argument(
         "--output_dir",
@@ -485,7 +490,11 @@ def parse_arguments() -> argparse.Namespace:
 
     parser.add_argument("--config", help="Path to config file (default: config.json)", default="config.json")
 
-    return parser.parse_args()
+    return parser
+
+
+def parse_arguments() -> argparse.Namespace:
+    return build_parser().parse_args()
 
 
 def collect_input_files(input_dir: str, file_filter: str, config: Config) -> List[str]:

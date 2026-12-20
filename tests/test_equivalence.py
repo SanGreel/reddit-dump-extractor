@@ -173,17 +173,18 @@ def main():
             ok = r.returncode == 0
             check(f"--workers {w} exits cleanly", ok, r.stderr[-500:])
             outputs[w] = {n: pd.read_csv(os.path.join(out_dir, n), dtype=str, keep_default_na=False)
-                          for n in sorted(os.listdir(out_dir))} if ok else {}
+                          for n in sorted(os.listdir(out_dir)) if n.endswith(".csv")} if ok else {}
             if w == 2 and ok:
                 check("--workers 2: per-file progress logged from workers",
                       "RC_a.zst" in r.stderr and "RC_b.zst" in r.stderr)
         # summary counts only this run's files, not what was already in the output dir
+        # (--redo: without it the finished files would be skipped)
         out_dir = os.path.join(tmp, "workers1")
         with open(os.path.join(out_dir, "RS_old_run.csv"), "w") as f:
             f.write("id\nold\n")
         r = subprocess.run(
             [sys.executable, os.path.join(repo, "reddit_zst_filter_zstandard.py"), dumps,
-             "--value", ",".join(VALUES), "--fields", ",".join(fields),
+             "--value", ",".join(VALUES), "--fields", ",".join(fields), "--redo",
              "--output_dir", out_dir, "--config", os.path.join(tmp, "config.json")],
             cwd=tmp, capture_output=True, text=True)
         check("summary: 'Output files created' counts only this run",

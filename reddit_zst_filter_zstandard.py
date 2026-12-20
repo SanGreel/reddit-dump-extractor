@@ -13,10 +13,13 @@ import pandas as pd
 import psutil
 
 from reddit_filter_utils import (
-    parse_arguments, Config, MemoryMonitor, load_filter_values, resolve_output_format,
+    build_parser, Config, MemoryMonitor, load_filter_values, resolve_output_format,
     collect_input_files, generate_output_path, FileReader, json_loads,
     DataNormalizer, setup_logging, build_prefilter, iter_candidate_lines,
     resolve_fields, format_eta, field_matches, write_dataframe
+)
+from reddit_run_state import (
+    filter_signature, read_manifest, append_manifest, is_done, remove_leftovers, print_status
 )
 
 
@@ -241,8 +244,36 @@ def _run_task(task):
     return process_file_python(*task)
 
 
+def add_python_method_arguments(parser):
+    """Options only the Python method has."""
+    parser.add_argument(
+        "--redo",
+        help="Process files again even if an earlier run into --output_dir finished them",
+        action='store_true',
+        default=False
+    )
+    parser.add_argument(
+        "--status",
+        help="Print what earlier runs into --output_dir finished, and exit",
+        action='store_true',
+        default=False
+    )
+
+
+def parse_python_arguments():
+    parser = build_parser(input_optional=True)
+    add_python_method_arguments(parser)
+    args = parser.parse_args()
+    if args.input is None and not args.status:
+        parser.error("the following arguments are required: input")
+    return args
+
+
 def main():
-    args = parse_arguments()
+    args = parse_python_arguments()
+    if args.status:
+        print_status(args.output_dir)
+        return
     config = Config(args.config)
     args.format = resolve_output_format(args.format, config)
     log = setup_logging(config)
@@ -265,6 +296,11 @@ def main():
     log.info("=" * 80)
 
     os.makedirs(args.output_dir, exist_ok=True)
+    removed = remove_leftovers(args.output_dir)
+    if removed:
+        log.info(f"Removed {removed} leftover temporary file(s) from an interrupted run")
+    signature = filter_signature(args, fields)
+    manifest = read_manifest(args.output_dir)
 
     memory_monitor = MemoryMonitor()
     file_reader = FileReader(config)
@@ -282,6 +318,18 @@ def main():
     if len(input_files) == 0:
         log.error("No matching files found!")
         sys.exit(1)
+
+    def task_key(input_file):
+        return os.path.relpath(input_file, args.input).replace(os.sep, '/')
+
+    if not args.redo:
+        done = {f for f in input_files if is_done(manifest.get(task_key(f)), signature, args.output_dir)}
+        if done:
+            log.info(f"Skipping {len(done)} file(s) already done (use --redo to process them again)")
+            input_files = [f for f in input_files if f not in done]
+        if not input_files:
+            log.info("Nothing left to do.")
+            return
 
     total_processed = 0
     total_lines = 0
@@ -309,8 +357,19 @@ def main():
         file_path, lines_processed, matched_count, error_count, failed = result
         if failed:
             failed_files.append(file_path)
-        if matched_count > 0 and os.path.exists(output_of[file_path]):
+        created = matched_count > 0 and os.path.exists(output_of[file_path])
+        if created:
             created_files.append(output_of[file_path])
+        append_manifest(args.output_dir, {
+            "task": task_key(file_path),
+            "status": "failed" if failed else "ok",
+            "rows": matched_count,
+            "lines": lines_processed,
+            "errors": error_count,
+            "outputs": [os.path.relpath(output_of[file_path], args.output_dir).replace(os.sep, '/')]
+            if created else [],
+            "signature": signature,
+        })
         total_processed += 1
         total_lines += lines_processed
         total_matched += matched_count
@@ -341,7 +400,8 @@ def main():
                 listener.stop()
 
     except KeyboardInterrupt:
-        log.warning("Processing interrupted by user")
+        log.warning("Processing interrupted by user. Finished files are kept; "
+                    "run the same command again to continue.")
         sys.exit(1)
     except Exception as e:
         log.error(f"Error during processing: {e}")
