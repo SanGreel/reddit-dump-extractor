@@ -49,16 +49,30 @@ def write_zst(path, records, trailing_newline=False):
     Path(path).write_bytes(zstandard.ZstdCompressor().compress(text.encode("utf-8")))
 
 
-def write_corrupt_zst(path, n_records=3000):
-    """Write a .zst file whose last quarter is damaged, so reading fails part way."""
+def random_records(n_records):
+    """Matching records with random bodies, so they don't compress to almost nothing."""
     rng = random.Random(1)
-    records = [
+    return [
         {"id": f"r{i}", "subreddit": "AskReddit",
          "body": "".join(rng.choice("abcdefgh ") for _ in range(200))}
         for i in range(n_records)
     ]
+
+
+def compress_records(records):
     text = "\n".join(json.dumps(r, separators=(",", ":")) for r in records) + "\n"
-    data = bytearray(zstandard.ZstdCompressor().compress(text.encode("utf-8")))
+    return zstandard.ZstdCompressor().compress(text.encode("utf-8"))
+
+
+def write_truncated_zst(path, n_records=3000, keep=0.5):
+    """Write only the first part of a .zst file, like an interrupted download."""
+    data = compress_records(random_records(n_records))
+    Path(path).write_bytes(data[:int(len(data) * keep)])
+
+
+def write_corrupt_zst(path, n_records=3000):
+    """Write a .zst file whose last quarter is damaged, so reading fails part way."""
+    data = bytearray(compress_records(random_records(n_records)))
     start = len(data) * 3 // 4
     for i in range(start, start + 64):
         data[i] ^= 0xFF

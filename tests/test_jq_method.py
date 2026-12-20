@@ -14,6 +14,7 @@ import pytest
 
 from conftest import (
     JQ_SCRIPT, PYTHON_SCRIPT, RECORDS, read_parquet_output, run_filter, write_corrupt_zst,
+    write_truncated_zst,
 )
 
 HAS_TOOLS = (
@@ -69,6 +70,34 @@ def test_jq_method_keeps_rows_read_before_an_error(tmp_path, config_path):
     assert "RC_2020-02.zst" in result.stderr
     rows = read_parquet_output(out, "RC_2020-02")
     assert 0 < len(rows) < 3000
+
+
+@needs_tools
+def test_jq_method_reports_truncated_dump(tmp_path, config_path):
+    dump_dir = tmp_path / "dumps"
+    dump_dir.mkdir()
+    write_truncated_zst(dump_dir / "RC_2020-03.zst", n_records=3000)
+    out = tmp_path / "out"
+
+    result = run_filter(JQ_SCRIPT, dump_dir, out, config_path, "--format", "parquet", "--value", "askreddit")
+
+    assert result.returncode == 1
+    assert "Partial RC_2020-03.zst" in result.stderr
+    rows = read_parquet_output(out, "RC_2020-03")
+    assert 0 < len(rows) < 3000
+
+
+@needs_tools
+def test_jq_method_default_format_comes_from_config(dump_dir, tmp_path, config_path):
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["output"]["default_format"] = "parquet"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    out = tmp_path / "out"
+
+    result = run_filter(JQ_SCRIPT, dump_dir, out, config_path, "--value", "askreddit")
+
+    assert result.returncode == 0, result.stderr
+    assert read_parquet_output(out)["id"].tolist() == ["c1", "c2", "c7"]
 
 
 @needs_tools

@@ -13,7 +13,7 @@ import pandas as pd
 import psutil
 
 from reddit_filter_utils import (
-    parse_arguments, Config, MemoryMonitor, load_filter_values,
+    parse_arguments, Config, MemoryMonitor, load_filter_values, resolve_output_format,
     collect_input_files, generate_output_path, FileReader, json_loads,
     DataNormalizer, setup_logging, build_prefilter, iter_candidate_lines,
     resolve_fields, format_eta, field_matches, write_dataframe
@@ -244,6 +244,7 @@ def _run_task(task):
 def main():
     args = parse_arguments()
     config = Config(args.config)
+    args.format = resolve_output_format(args.format, config)
     log = setup_logging(config)
 
     fields = resolve_fields(args.fields, config)

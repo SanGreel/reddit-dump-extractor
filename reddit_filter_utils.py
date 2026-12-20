@@ -62,6 +62,10 @@ def setup_logging(config: Config) -> logging.Logger:
     return log
 
 
+class TruncatedFileError(Exception):
+    """The .zst file ends in the middle of a zstd frame, e.g. after an interrupted download."""
+
+
 class FileReader:
     def __init__(self, config: Config):
         self.config = config
@@ -117,28 +121,57 @@ class FileReader:
         character split between two reads is not a problem (b"\n" never
         occurs inside a utf-8 sequence). compressed_pos is how far into the
         .zst file we are, for progress/ETA.
+
+        If the file ends in the middle of a zstd frame (e.g. an interrupted
+        download), the complete lines are yielded, the cut-off last line is
+        dropped and TruncatedFileError is raised.
         """
         chunk_size = self.config.get('file_reading', 'chunk_size_bytes')
+        read_size = min(chunk_size, 1 << 20)  # compressed bytes per read
         compressed_size = os.path.getsize(file_path)
+        dctx = zstandard.ZstdDecompressor(
+            max_window_size=self.config.get('file_reading', 'zst_max_window_size_bytes'))
         with open(file_path, 'rb') as file_handle:
-            reader = zstandard.ZstdDecompressor(
-                max_window_size=self.config.get('file_reading', 'zst_max_window_size_bytes')
-            ).stream_reader(file_handle)
+            dobj = dctx.decompressobj()
+            in_frame = False  # dobj got input but has not reached the end of its frame
+            pieces, size = [], 0
             remainder = b''
             while True:
-                chunk = reader.read(chunk_size)
-                if not chunk:
+                raw = file_handle.read(read_size)
+                if not raw:
                     break
-                data = remainder + chunk
+                while raw:
+                    out = dobj.decompress(raw)
+                    in_frame = True
+                    raw = b''
+                    if dobj.eof:
+                        # A file can hold several frames; zstd -dc reads them all
+                        raw = dobj.unused_data
+                        dobj = dctx.decompressobj()
+                        in_frame = False
+                    if out:
+                        pieces.append(out)
+                        size += len(out)
+                if size < chunk_size:
+                    continue
+                data = remainder + b''.join(pieces)
+                pieces, size = [], 0
                 last_nl = data.rfind(b'\n')
                 if last_nl == -1:
                     remainder = data
                     continue
                 remainder = data[last_nl + 1:]
                 yield data[:last_nl + 1], file_handle.tell(), compressed_size
-            if remainder:
-                yield remainder + b'\n', compressed_size, compressed_size
-            reader.close()
+            data = remainder + b''.join(pieces)
+            if in_frame:
+                last_nl = data.rfind(b'\n')
+                if last_nl != -1:
+                    yield data[:last_nl + 1], compressed_size, compressed_size
+                raise TruncatedFileError("file ends in the middle of a zstd frame (truncated download?)")
+            if data:
+                if not data.endswith(b'\n'):
+                    data += b'\n'  # last line of a file that doesn't end with a newline
+                yield data, compressed_size, compressed_size
 
 
 class MemoryMonitor:
@@ -351,6 +384,14 @@ def resolve_fields(fields_arg: Optional[str], config: 'Config') -> Optional[List
     return [f.strip() for f in fields_arg.split(',') if f.strip()]
 
 
+def resolve_output_format(format_arg: Optional[str], config: Config) -> str:
+    """--format if given, else output.default_format from config.json (csv if unset)."""
+    output_format = format_arg or config._config.get('output', {}).get('default_format') or 'csv'
+    if output_format not in ('parquet', 'csv'):
+        sys.exit(f"Unknown output.default_format in config.json: {output_format!r} (use parquet or csv)")
+    return output_format
+
+
 def format_eta(seconds: float) -> str:
     seconds = int(max(seconds, 0))
     h, rem = divmod(seconds, 3600)
@@ -374,9 +415,9 @@ def parse_arguments() -> argparse.Namespace:
 
     parser.add_argument(
         "--format",
-        help="Output format: parquet or csv (default: csv)",
+        help="Output format: parquet or csv (default: output.default_format in config.json, csv)",
         choices=['parquet', 'csv'],
-        default='csv'
+        default=None
     )
 
     parser.add_argument(
@@ -415,7 +456,7 @@ def parse_arguments() -> argparse.Namespace:
         "--fields",
         help="Keep only these fields: comma-separated list or a preset name from "
              "config.json field_presets (e.g. submissions, comments). "
-             "With --format csv the output is written in batches, so RAM stays flat.",
+             "The output is then written in batches (CSV and Parquet), so RAM stays flat.",
         default=None
     )
 
