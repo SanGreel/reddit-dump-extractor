@@ -154,14 +154,18 @@ class FileReader:
                         size += len(out)
                 if size < chunk_size:
                     continue
-                data = remainder + b''.join(pieces)
-                pieces, size = [], 0
+                pieces.insert(0, remainder)
+                data = b''.join(pieces)  # one copy; remainder + join would make two
+                pieces, size, out = [], 0, None  # out is the last piece: let it go too
                 last_nl = data.rfind(b'\n')
                 if last_nl == -1:
                     remainder = data
                     continue
                 remainder = data[last_nl + 1:]
-                yield data[:last_nl + 1], file_handle.tell(), compressed_size
+                block = data[:last_nl + 1]
+                del data  # don't hold a second copy of the block while the next one is read
+                yield block, file_handle.tell(), compressed_size
+                del block
             data = remainder + b''.join(pieces)
             if in_frame:
                 last_nl = data.rfind(b'\n')
