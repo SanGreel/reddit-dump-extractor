@@ -144,3 +144,43 @@ def test_default_format_comes_from_config(dump_dir, tmp_path, config_path):
 
     assert result.returncode == 0, result.stderr
     assert read_parquet_output(out)["id"].tolist() == ["c1", "c2", "c7"]
+
+
+def test_partition_by_value_writes_one_folder_per_value(dump_dir, tmp_path, config_path):
+    out = tmp_path / "out"
+    result = run_filter(PYTHON_SCRIPT, dump_dir, out, config_path, "--format", "parquet",
+                        "--value", "AskReddit,ukraine", "--partition_by_value")
+
+    assert result.returncode == 0, result.stderr
+    assert read_parquet_output(out / "subreddit=AskReddit")["id"].tolist() == ["c1", "c2", "c7"]
+    assert read_parquet_output(out / "subreddit=ukraine")["id"].tolist() == ["c3"]
+    assert not (out / "RC_2020-01.parquet").exists()
+
+
+def test_partition_by_value_with_streaming_fields(dump_dir, tmp_path, config_path):
+    out = tmp_path / "out"
+    result = run_filter(PYTHON_SCRIPT, dump_dir, out, config_path, "--format", "csv",
+                        "--value", "AskReddit,ukraine", "--partition_by_value",
+                        "--fields", "id,subreddit", "--batch_size", "1")
+
+    assert result.returncode == 0, result.stderr
+    with open(out / "subreddit=AskReddit" / "RC_2020-01.csv", newline="", encoding="utf-8") as f:
+        assert [row["id"] for row in csv.DictReader(f)] == ["c1", "c2", "c7"]
+    with open(out / "subreddit=ukraine" / "RC_2020-01.csv", newline="", encoding="utf-8") as f:
+        assert [row["id"] for row in csv.DictReader(f)] == ["c3"]
+
+
+def test_partition_by_value_rejects_regex(dump_dir, tmp_path, config_path):
+    result = run_filter(PYTHON_SCRIPT, dump_dir, tmp_path / "out", config_path,
+                        "--regex", "--value", "ask.*", "--partition_by_value")
+
+    assert result.returncode == 2
+    assert "--partition_by_value needs exact values, not --regex" in result.stderr
+
+
+def test_partition_by_value_rejects_value_that_is_not_a_folder_name(dump_dir, tmp_path, config_path):
+    result = run_filter(PYTHON_SCRIPT, dump_dir, tmp_path / "out", config_path,
+                        "--field", "body", "--value", "a/b", "--partition_by_value")
+
+    assert result.returncode == 2
+    assert "cannot be used as a folder name" in result.stderr

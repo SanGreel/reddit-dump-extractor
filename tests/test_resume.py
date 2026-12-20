@@ -140,3 +140,19 @@ def test_manifest_records_each_file(dump_dir, tmp_path, config_path):
     assert record["status"] == "ok"
     assert record["rows"] == 3
     assert record["outputs"] == ["RC_2020-01.parquet"]
+
+
+def test_resume_with_partition_by_value(dump_dir, tmp_path, config_path):
+    out = tmp_path / "out"
+    args = ("--value", "AskReddit,ukraine", "--partition_by_value")
+    assert run(dump_dir, out, config_path, *args).returncode == 0
+    os.remove(out / "subreddit=ukraine" / "RC_2020-01.parquet")
+
+    second = run(dump_dir, out, config_path, *args)
+
+    # One of the file's two outputs is gone, so the file is processed again
+    assert second.returncode == 0, second.stderr
+    assert "Skipping" not in second.stderr
+    assert read_parquet_output(out / "subreddit=ukraine")["id"].tolist() == ["c3"]
+    third = run(dump_dir, out, config_path, *args)
+    assert "Skipping 1 file(s) already done" in third.stderr

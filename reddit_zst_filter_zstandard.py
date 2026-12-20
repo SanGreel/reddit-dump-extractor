@@ -7,7 +7,7 @@ import os
 import sys
 import time
 import re
-from typing import Union, List, Set, Tuple, Optional
+from typing import Dict, Union, List, Set, Tuple, Optional
 
 import pandas as pd
 import psutil
@@ -16,7 +16,7 @@ from reddit_filter_utils import (
     build_parser, Config, MemoryMonitor, load_filter_values, resolve_output_format,
     collect_input_files, generate_output_path, FileReader, json_loads,
     DataNormalizer, setup_logging, build_prefilter, iter_candidate_lines,
-    resolve_fields, format_eta, field_matches, write_dataframe
+    resolve_fields, format_eta, field_matches, write_dataframe, value_to_text
 )
 from reddit_run_state import (
     filter_signature, read_manifest, append_manifest, is_done, remove_leftovers, print_status
@@ -131,6 +131,61 @@ class OutputWriter:
             os.remove(self.tmp_path)
 
 
+# Characters that Windows, macOS or Linux do not allow in a folder name
+_UNSAFE_FOLDER_CHARS = set('<>:"/\\|?*')
+
+
+def typed_values(value_arg: str) -> Dict[str, str]:
+    """--value as typed, keyed by its lowercase form: names the --partition_by_value folders."""
+    typed = {}
+    for v in value_arg.split(","):
+        v = v.strip()
+        if v:
+            typed.setdefault(v.lower(), v)
+    return typed
+
+
+def partition_output_path(output_path: str, field: str, typed_value: str) -> str:
+    """output/RC_2020-01.csv -> output/subreddit=AskReddit/RC_2020-01.csv"""
+    return os.path.join(os.path.dirname(output_path), f"{field}={typed_value}",
+                        os.path.basename(output_path))
+
+
+class PartitionedWriter:
+    """One OutputWriter per filter value, each in its own <field>=<value> folder."""
+
+    def __init__(self, output_path: str, field: str, partition: Dict[str, str], output_format: str,
+                 config: Config, fields: Optional[List[str]], batch_size: int):
+        self.output_path = output_path
+        self.field = field
+        self.partition = partition
+        self.args = (output_format, config, fields, batch_size)
+        self.writers: Dict[str, OutputWriter] = {}
+
+    @property
+    def count(self) -> int:
+        return sum(w.count for w in self.writers.values())
+
+    def add(self, obj: dict):
+        typed = self.partition[value_to_text(obj.get(self.field)).lower()]
+        writer = self.writers.get(typed)
+        if writer is None:
+            path = partition_output_path(self.output_path, self.field, typed)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            writer = self.writers[typed] = OutputWriter(path, *self.args)
+        writer.add(obj)
+
+    def close(self):
+        created = False
+        for writer in self.writers.values():
+            created = writer.close() or created
+        return created
+
+    def abort(self):
+        for writer in self.writers.values():
+            writer.abort()
+
+
 def process_file_python(
         file_path: str,
         field: str,
@@ -144,6 +199,7 @@ def process_file_python(
         prefilter=None,
         fields: Optional[List[str]] = None,
         batch_size: int = 100000,
+        partition: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, int, int, int, bool]:
     """
     Process one .zst file using Python's zstandard library.
@@ -152,12 +208,20 @@ def process_file_python(
     are parsed; the exact check below is unchanged, so the matched records
     are the same. Malformed lines are then counted only among candidates.
 
+    With `partition` (lowercase value -> value as typed), each value is written to
+    its own folder next to output_path, see partition_output_path.
+
     Returns (file_path, lines, matched, error_lines, failed). failed is True when the
     file could not be read to the end or the output could not be written.
     """
     if log is None:  # inside a worker process
         log = logging.getLogger("reddit_filter")
-    writer = OutputWriter(output_path, output_format, config, fields, batch_size)
+    if partition:
+        writer = PartitionedWriter(output_path, field, partition, output_format, config, fields, batch_size)
+        where = partition_output_path(output_path, field, "*")
+    else:
+        writer = OutputWriter(output_path, output_format, config, fields, batch_size)
+        where = output_path
     lines_processed = 0
     error_lines = 0
     failed = False
@@ -222,7 +286,7 @@ def process_file_python(
     if created:
         log.info(
             f"{status} {name}: {lines_processed:,} lines, "
-            f"{writer.count:,} matched, {error_lines:,} errors -> {output_path}")
+            f"{writer.count:,} matched, {error_lines:,} errors -> {where}")
     else:
         log.info(
             f"{status} {name}: {lines_processed:,} lines, "
@@ -258,6 +322,12 @@ def add_python_method_arguments(parser):
         action='store_true',
         default=False
     )
+    parser.add_argument(
+        "--partition_by_value",
+        help="Write each --value to its own folder, e.g. output/subreddit=AskReddit/RC_2020-01.csv",
+        action='store_true',
+        default=False
+    )
 
 
 def parse_python_arguments():
@@ -266,6 +336,12 @@ def parse_python_arguments():
     args = parser.parse_args()
     if args.input is None and not args.status:
         parser.error("the following arguments are required: input")
+    if args.partition_by_value:
+        if args.regex:
+            parser.error("--partition_by_value needs exact values, not --regex")
+        for v in typed_values(args.value).values():
+            if v in ('.', '..') or _UNSAFE_FOLDER_CHARS & set(v):
+                parser.error(f"--partition_by_value: value {v!r} cannot be used as a folder name")
     return args
 
 
@@ -342,32 +418,39 @@ def main():
     log.info("Starting processing...")
     log.info("=" * 80)
 
+    partition = typed_values(args.value) if args.partition_by_value else None
     tasks = [
         (input_file, args.field, values, args.regex,
          generate_output_path(input_file, args.output_dir, args.format, config),
-         args.format, config, None, file_reader, prefilter, fields, batch_size)
+         args.format, config, None, file_reader, prefilter, fields, batch_size, partition)
         for input_file in input_files
     ]
 
     output_of = {task[0]: task[4] for task in tasks}  # input file -> its output path
     created_files = []
 
+    def outputs_of(file_path):
+        """Output files of one input file that exist now."""
+        if partition:
+            paths = [partition_output_path(output_of[file_path], args.field, v) for v in partition.values()]
+        else:
+            paths = [output_of[file_path]]
+        return [p for p in paths if os.path.exists(p)]
+
     def account(result):
         nonlocal total_processed, total_lines, total_matched, total_errors
         file_path, lines_processed, matched_count, error_count, failed = result
         if failed:
             failed_files.append(file_path)
-        created = matched_count > 0 and os.path.exists(output_of[file_path])
-        if created:
-            created_files.append(output_of[file_path])
+        created = outputs_of(file_path) if matched_count > 0 else []
+        created_files.extend(created)
         append_manifest(args.output_dir, {
             "task": task_key(file_path),
             "status": "failed" if failed else "ok",
             "rows": matched_count,
             "lines": lines_processed,
             "errors": error_count,
-            "outputs": [os.path.relpath(output_of[file_path], args.output_dir).replace(os.sep, '/')]
-            if created else [],
+            "outputs": [os.path.relpath(p, args.output_dir).replace(os.sep, '/') for p in created],
             "signature": signature,
         })
         total_processed += 1
