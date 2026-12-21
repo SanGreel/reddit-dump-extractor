@@ -1,11 +1,12 @@
 """--source arctic: the same command downloads months from the Arctic Shift API (fake, no network)."""
 import json
 import os
+import threading
 
 import pandas as pd
 
 from conftest import (
-    PYTHON_SCRIPT, RECORDS, read_parquet_output, run_arctic, run_filter, write_zst,
+    PYTHON_SCRIPT, RECORDS, read_parquet_output, run_arctic, run_filter, start_arctic, wait_until, write_zst,
 )
 from fake_arctic import make_records, month_bounds
 
@@ -201,3 +202,41 @@ def test_end_month_that_is_not_over_is_refused(fake_arctic, tmp_path, config_pat
     assert result.returncode == 2
     assert f"--end {current} is not over yet" in result.stderr
     assert fake_arctic.log == []
+
+
+def test_ctrl_c_is_noticed_while_requests_are_waiting(fake_arctic, tmp_path, config_path):
+    """Ctrl+C stops the download at once, not only when a month is finished: on Windows a
+    wait without a timeout cannot be interrupted."""
+    fake_arctic.records["comments"] = make_records(1000, "AskReddit", START, END)  # several pages
+    fake_arctic.gate = threading.Event()  # the first request waits until the test opens it
+    ctrl_c = tmp_path / "ctrl_c"
+    child = start_arctic(fake_arctic, tmp_path / "out", config_path, "--value", "AskReddit",
+                         "--kind", "comments", *JAN, mode=["interrupt-on-file", str(ctrl_c)])
+    try:
+        assert wait_until(lambda: fake_arctic.log), "the run made no request"
+        ctrl_c.touch()
+        noticed = child.wait_for_line("Stopping", timeout=15)
+    finally:
+        fake_arctic.gate.set()
+        code, log = child.finish()
+    assert noticed, log
+    assert code == 1
+    assert "Interrupted" in log
+    assert len(fake_arctic.log) == 1  # no request after Ctrl+C
+
+
+def test_error_in_main_loop_stops_the_downloads(fake_arctic, tmp_path, config_path):
+    """After an unexpected error (here the manifest cannot be written) no more months are
+    downloaded, since none of them could be recorded."""
+    months = ["2020-01", "2020-02", "2020-03", "2020-04"]
+    fake_arctic.records["comments"] = [r for i, ym in enumerate(months)
+                                       for r in make_records(1000, "AskReddit", *month_bounds(ym), prefix=f"m{i}_")]
+    child = start_arctic(fake_arctic, tmp_path / "out", config_path, "--value", "AskReddit",
+                         "--kind", "comments", "--start", "2020-01", "--end", "2020-04", mode="manifest-fails")
+
+    code, log = child.finish()
+
+    assert code == 1
+    assert "No space left on device" in log
+    april = month_bounds("2020-04")[0]
+    assert [r for r in fake_arctic.searches() if int(r["params"]["after"]) >= april - 1] == []

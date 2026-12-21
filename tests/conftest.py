@@ -123,14 +123,18 @@ def run_filter(script, input_dir, output_dir, config_path, *args, env=None):
 class Child:
     """A run of the Python method in the background. Its log (stderr) is collected line by line.
 
-    mode None runs the script itself; otherwise tests/patched_run.py with that mode.
+    mode None runs the script itself; otherwise tests/patched_run.py with that mode
+    (a list for a mode with arguments).
     """
 
     def __init__(self, mode, output_dir, config_path, *args):
-        target = [str(REPO / PYTHON_SCRIPT)] if mode is None else [str(REPO / "tests" / "patched_run.py"), mode]
+        if mode is None:
+            target = [str(REPO / PYTHON_SCRIPT)]
+        else:
+            target = [str(REPO / "tests" / "patched_run.py"), *([mode] if isinstance(mode, str) else mode)]
         self.proc = subprocess.Popen(
             [sys.executable, *target, *filter_args(None, output_dir, config_path, *args)],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"},
             cwd=str(Path(config_path).parent),
         )
@@ -149,10 +153,6 @@ class Child:
         """True once a log line contains text; False after timeout seconds."""
         with self.changed:
             return self.changed.wait_for(lambda: any(text in line for line in self.lines), timeout)
-
-    def send_line(self):
-        self.proc.stdin.write("\n")
-        self.proc.stdin.flush()
 
     def finish(self, timeout=60):
         """Wait for the run to end; returns (exit code, whole log)."""

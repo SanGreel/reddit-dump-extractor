@@ -9,7 +9,7 @@ import sys
 import time
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Dict, Union, List, Set, Tuple, Optional
 
 import pandas as pd
@@ -585,16 +585,25 @@ def run_arctic(args, config, log, values, fields, batch_size, signature, manifes
         append_manifest(args.output_dir, record)
 
     pool = ThreadPoolExecutor(max_workers=workers)
+    pending = {pool.submit(run_job, job) for job in jobs}
     try:
-        for future in as_completed([pool.submit(run_job, job) for job in jobs]):
-            result = future.result()
-            if result is not None:
-                account(result)
-    except KeyboardInterrupt:
+        while pending:
+            # with a timeout: on Windows, Ctrl+C cannot interrupt a wait without one
+            finished, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+            for future in finished:
+                result = future.result()
+                if result is not None:
+                    account(result)
+    except BaseException as exc:
+        # Ctrl+C or an error (e.g. the manifest cannot be written): months finished from
+        # now on could not be recorded, so start no more requests and drop queued months
         client.stop.set()
+        log.warning("Stopping: waiting for the requests in progress to end")
         pool.shutdown(wait=True, cancel_futures=True)
-        log.warning("Interrupted. Finished months are kept; run the same command again to continue.")
-        sys.exit(1)
+        if isinstance(exc, KeyboardInterrupt):
+            log.warning("Interrupted. Finished months are kept; run the same command again to continue.")
+            sys.exit(1)
+        raise
     pool.shutdown(wait=True)
 
     log.info("=" * 80)
