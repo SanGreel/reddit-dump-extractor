@@ -11,7 +11,7 @@ from typing import Optional, Union, List, Set, Tuple
 import re
 
 from reddit_filter_utils import (
-    parse_arguments, Config, MemoryMonitor, load_filter_values,
+    parse_arguments, Config, MemoryMonitor, load_filter_values, resolve_output_format,
     collect_input_files, generate_output_path, build_jq_filter,
     build_jq_program, DataNormalizer, setup_logging, write_dataframe
 )
@@ -182,6 +182,7 @@ def process_file_shell(
 def main():
     args = parse_arguments()
     config = Config(args.config)
+    args.format = resolve_output_format(args.format, config)
     log = setup_logging(config)
 
     log.info("=" * 80)
@@ -266,7 +267,7 @@ def main():
     log.info(f"Total records matched: {total_matched:,}")
     log.info(f"Total errors: {total_errors:,}")
     log.info(f"Elapsed time: {elapsed:.1f} seconds")
-    if total_lines > 0:
+    if total_lines > 0 and elapsed > 0:  # elapsed can be 0.0 on Windows for a tiny file
         log.info(f"Processing rate: {total_lines / elapsed:.0f} lines/second")
     log.info(f"Output directory: {args.output_dir}")
 

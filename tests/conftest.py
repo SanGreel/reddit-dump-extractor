@@ -4,6 +4,8 @@ import os
 import random
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -49,16 +51,30 @@ def write_zst(path, records, trailing_newline=False):
     Path(path).write_bytes(zstandard.ZstdCompressor().compress(text.encode("utf-8")))
 
 
-def write_corrupt_zst(path, n_records=3000):
-    """Write a .zst file whose last quarter is damaged, so reading fails part way."""
+def random_records(n_records):
+    """Matching records with random bodies, so they don't compress to almost nothing."""
     rng = random.Random(1)
-    records = [
+    return [
         {"id": f"r{i}", "subreddit": "AskReddit",
          "body": "".join(rng.choice("abcdefgh ") for _ in range(200))}
         for i in range(n_records)
     ]
+
+
+def compress_records(records):
     text = "\n".join(json.dumps(r, separators=(",", ":")) for r in records) + "\n"
-    data = bytearray(zstandard.ZstdCompressor().compress(text.encode("utf-8")))
+    return zstandard.ZstdCompressor().compress(text.encode("utf-8"))
+
+
+def write_truncated_zst(path, n_records=3000, keep=0.5):
+    """Write only the first part of a .zst file, like an interrupted download."""
+    data = compress_records(random_records(n_records))
+    Path(path).write_bytes(data[:int(len(data) * keep)])
+
+
+def write_corrupt_zst(path, n_records=3000):
+    """Write a .zst file whose last quarter is damaged, so reading fails part way."""
+    data = bytearray(compress_records(random_records(n_records)))
     start = len(data) * 3 // 4
     for i in range(start, start + 64):
         data[i] ^= 0xFF
@@ -85,12 +101,18 @@ def dump_dir(tmp_path):
     return folder
 
 
+def filter_args(input_dir, output_dir, config_path, *args):
+    """Command line arguments of a filter script (input_dir None leaves out the input folder)."""
+    return [*([str(input_dir)] if input_dir is not None else []),
+            "--output_dir", str(output_dir), "--config", str(config_path), *args]
+
+
 def run_filter(script, input_dir, output_dir, config_path, *args, env=None):
-    """Run a filter script the way a user does and return the CompletedProcess."""
-    cmd = [
-        sys.executable, str(REPO / script), str(input_dir),
-        "--output_dir", str(output_dir), "--config", str(config_path), *args,
-    ]
+    """Run a filter script the way a user does and return the CompletedProcess.
+
+    input_dir None leaves out the input folder (e.g. for --status or --source arctic).
+    """
+    cmd = [sys.executable, str(REPO / script), *filter_args(input_dir, output_dir, config_path, *args)]
     full_env = {**os.environ, "PYTHONUTF8": "1", **(env or {})}
     return subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8",
@@ -98,5 +120,76 @@ def run_filter(script, input_dir, output_dir, config_path, *args, env=None):
     )
 
 
+class Child:
+    """A run of the Python method in the background. Its log (stderr) is collected line by line.
+
+    mode None runs the script itself; otherwise tests/patched_run.py with that mode
+    (a list for a mode with arguments).
+    """
+
+    def __init__(self, mode, output_dir, config_path, *args):
+        if mode is None:
+            target = [str(REPO / PYTHON_SCRIPT)]
+        else:
+            target = [str(REPO / "tests" / "patched_run.py"), *([mode] if isinstance(mode, str) else mode)]
+        self.proc = subprocess.Popen(
+            [sys.executable, *target, *filter_args(None, output_dir, config_path, *args)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"},
+            cwd=str(Path(config_path).parent),
+        )
+        self.lines = []
+        self.changed = threading.Condition()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        for line in self.proc.stderr:
+            with self.changed:
+                self.lines.append(line)
+                self.changed.notify_all()
+
+    def wait_for_line(self, text, timeout=30):
+        """True once a log line contains text; False after timeout seconds."""
+        with self.changed:
+            return self.changed.wait_for(lambda: any(text in line for line in self.lines), timeout)
+
+    def finish(self, timeout=60):
+        """Wait for the run to end; returns (exit code, whole log)."""
+        self.proc.wait(timeout)
+        self.reader.join(timeout)
+        return self.proc.returncode, "".join(self.lines)
+
+
+def start_arctic(fake, output_dir, config_path, *args, mode=None):
+    """Like run_arctic, but in the background: returns a Child."""
+    return Child(mode, output_dir, config_path, "--source", "arctic", "--api_url", fake.url,
+                 "--min_interval", "0", "--retry_delay", "0", *args)
+
+
+def wait_until(condition, timeout=30):
+    """Poll condition() until it is true; False after timeout seconds."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def read_parquet_output(output_dir, name="RC_2020-01"):
     return pd.read_parquet(Path(output_dir) / f"{name}.parquet")
+
+
+@pytest.fixture
+def fake_arctic():
+    """A local fake of the Arctic Shift API (tests/fake_arctic.py)."""
+    from fake_arctic import FakeArctic
+    with FakeArctic() as server:
+        yield server
+
+
+def run_arctic(fake, output_dir, config_path, *args):
+    """Run the Python method with --source arctic against the fake API, without waits."""
+    return run_filter(PYTHON_SCRIPT, None, output_dir, config_path, "--source", "arctic",
+                      "--api_url", fake.url, "--min_interval", "0", "--retry_delay", "0", *args)
