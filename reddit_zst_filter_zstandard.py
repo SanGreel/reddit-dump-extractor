@@ -38,10 +38,15 @@ class OutputWriter:
     Output goes to a temporary file that gets its final name only in close(),
     so an interrupted or failed run never leaves a half-written file that
     looks finished.
+
+    With `in_partition`, a PartitionedWriter decides when to flush, and Parquet
+    batches are appended to a rows file (opened only while writing) that close()
+    turns into the Parquet file: one open ParquetWriter per value would hit the
+    limit of open files with many values.
     """
 
     def __init__(self, output_path: str, output_format: str, config: Config,
-                 fields: Optional[List[str]], batch_size: int):
+                 fields: Optional[List[str]], batch_size: int, in_partition: bool = False):
         self.output_path = output_path
         self.output_format = output_format
         self.config = config
@@ -49,29 +54,36 @@ class OutputWriter:
         # with a fixed column list both formats can be written in batches
         self.stream = fields is not None
         self.batch_size = batch_size
+        self.in_partition = in_partition
         self.buffer = []
         self.written = 0
         self.count = 0
         self.parquet_writer = None
         self.tmp_path = output_path + '.tmp'
+        self.rows_path = output_path + '.rows.tmp'
 
     def add(self, obj: dict):
         if self.fields is not None:
             obj = {k: obj[k] for k in self.fields if k in obj}
         self.buffer.append(obj)
         self.count += 1
-        if self.stream and len(self.buffer) >= self.batch_size:
-            self._flush()
+        if self.stream and not self.in_partition and len(self.buffer) >= self.batch_size:
+            self.flush()
 
     def _frame(self) -> pd.DataFrame:
         return DataNormalizer.to_dataframe(self.buffer, self.config, columns=self.fields)
 
-    def _flush(self):
+    def flush(self):
+        """Write the buffered records out (streaming mode)."""
         if not self.buffer:
             return
         df = self._frame()
         if self.output_format == 'parquet':
-            self._write_parquet_batch(df)
+            columns = [self._strings(df[c]) for c in self.fields]
+            if self.in_partition:
+                self._append_rows(columns)
+            else:
+                self._write_parquet_batch(columns)
         else:
             df.to_csv(
                 self.tmp_path,
@@ -83,14 +95,21 @@ class OutputWriter:
         self.written += len(self.buffer)
         self.buffer = []
 
-    def _write_parquet_batch(self, df: pd.DataFrame):
+    @staticmethod
+    def _strings(col: pd.Series) -> List[Optional[str]]:
         """
-        Append one row group. Parquet needs the same schema for every batch,
-        but pandas infers types per batch (a column can be int in one batch and
-        all-empty in the next). So in streaming mode every column is stored as
-        a string, with missing values as nulls; the values are the same text
-        the CSV output would contain. Cast types after loading if needed.
+        Parquet needs the same schema for every batch, but pandas infers types per
+        batch (a column can be int in one batch and all-empty in the next). So in
+        streaming mode every column is stored as a string, with missing values as
+        nulls; the values are the same text the CSV output would contain. Cast
+        types after loading if needed.
         """
+        col = col.astype(object)
+        col = col.where(col.notna(), None)
+        return [None if v is None else str(v) for v in col]
+
+    def _write_parquet_batch(self, columns: List[List[Optional[str]]]):
+        """Append one row group, one list of strings per field."""
         import pyarrow as pa
         import pyarrow.parquet as pq
         if self.parquet_writer is None:
@@ -98,17 +117,33 @@ class OutputWriter:
             self.parquet_writer = pq.ParquetWriter(
                 self.tmp_path, schema,
                 compression=self.config.get('output', 'parquet_compression'))
-        arrays = []
-        for c in self.fields:
-            col = df[c].astype(object)
-            col = col.where(col.notna(), None)
-            arrays.append(pa.array([None if v is None else str(v) for v in col], type=pa.string()))
+        arrays = [pa.array(values, type=pa.string()) for values in columns]
         self.parquet_writer.write_table(pa.Table.from_arrays(arrays, schema=self.parquet_writer.schema))
+
+    def _append_rows(self, columns: List[List[Optional[str]]]):
+        with open(self.rows_path, 'a', encoding='utf-8') as f:
+            for row in zip(*columns):
+                f.write(json.dumps(row) + '\n')
+
+    def _rows_to_parquet(self):
+        """Turn the rows file into the Parquet file, batch_size rows per row group."""
+        rows = []
+        with open(self.rows_path, encoding='utf-8') as f:
+            for line in f:
+                rows.append(json.loads(line))
+                if len(rows) >= self.batch_size:
+                    self._write_parquet_batch([list(c) for c in zip(*rows)])
+                    rows = []
+        if rows:
+            self._write_parquet_batch([list(c) for c in zip(*rows)])
+        os.remove(self.rows_path)
 
     def close(self):
         """Write whatever is left and give the file its final name. Returns True if an output file exists."""
         if self.stream:
-            self._flush()
+            self.flush()
+            if self.in_partition and self.output_format == 'parquet' and self.written:
+                self._rows_to_parquet()
             if self.parquet_writer is not None:
                 self.parquet_writer.close()
                 self.parquet_writer = None
@@ -130,8 +165,9 @@ class OutputWriter:
             except Exception:
                 pass
             self.parquet_writer = None
-        if os.path.exists(self.tmp_path):
-            os.remove(self.tmp_path)
+        for path in (self.tmp_path, self.rows_path):
+            if os.path.exists(path):
+                os.remove(path)
 
 
 # Characters that Windows, macOS or Linux do not allow in a folder name
@@ -155,13 +191,20 @@ def partition_output_path(output_path: str, field: str, typed_value: str) -> str
 
 
 class PartitionedWriter:
-    """One OutputWriter per filter value, each in its own <field>=<value> folder."""
+    """One OutputWriter per filter value, each in its own <field>=<value> folder.
+
+    With fields (streaming), all values together buffer at most batch_size records,
+    so memory does not grow with the number of values.
+    """
 
     def __init__(self, output_path: str, field: str, partition: Dict[str, str], output_format: str,
                  config: Config, fields: Optional[List[str]], batch_size: int):
         self.output_path = output_path
         self.field = field
         self.partition = partition
+        self.stream = fields is not None
+        self.batch_size = batch_size
+        self.buffered = 0
         self.args = (output_format, config, fields, batch_size)
         self.writers: Dict[str, OutputWriter] = {}
 
@@ -175,8 +218,14 @@ class PartitionedWriter:
         if writer is None:
             path = partition_output_path(self.output_path, self.field, typed)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            writer = self.writers[typed] = OutputWriter(path, *self.args)
+            writer = self.writers[typed] = OutputWriter(path, *self.args, in_partition=True)
         writer.add(obj)
+        if self.stream:
+            self.buffered += 1
+            if self.buffered >= self.batch_size:
+                for w in self.writers.values():
+                    w.flush()
+                self.buffered = 0
 
     def close(self):
         created = False

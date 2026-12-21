@@ -98,13 +98,16 @@ def test_leftovers_from_killed_run_are_removed(dump_dir, tmp_path, config_path):
     out = tmp_path / "out"
     out.mkdir()
     (out / "RC_2020-01.parquet.tmp").write_bytes(b"half a file")
+    (out / "subreddit=ukraine").mkdir()
+    (out / "subreddit=ukraine" / "RC_2020-01.parquet.rows.tmp").write_text('["c3"]\n')
     (out / "notes.txt.tmp").write_text("not ours")
 
     result = run(dump_dir, out, config_path, "--value", "askreddit")
 
     assert result.returncode == 0, result.stderr
-    assert "Removed 1 leftover temporary file(s)" in result.stderr
+    assert "Removed 2 leftover temporary file(s)" in result.stderr
     assert not (out / "RC_2020-01.parquet.tmp").exists()
+    assert not (out / "subreddit=ukraine" / "RC_2020-01.parquet.rows.tmp").exists()
     assert (out / "notes.txt.tmp").exists()
     assert read_parquet_output(out)["id"].tolist() == ["c1", "c2", "c7"]
 

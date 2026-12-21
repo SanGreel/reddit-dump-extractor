@@ -1,11 +1,15 @@
 """End-to-end tests of reddit_zst_filter_zstandard.py on a tiny generated dump."""
 import csv
 import json
+import os
 
 import pandas as pd
+import psutil
 import pytest
 
 import zstandard
+
+from reddit_filter_utils import Config
 
 from conftest import (
     PYTHON_SCRIPT, RECORDS, read_parquet_output, run_filter, write_corrupt_zst, write_truncated_zst,
@@ -184,3 +188,52 @@ def test_partition_by_value_rejects_value_that_is_not_a_folder_name(dump_dir, tm
 
     assert result.returncode == 2
     assert "cannot be used as a folder name" in result.stderr
+
+
+def test_partition_by_value_with_streaming_fields_as_parquet(dump_dir, tmp_path, config_path):
+    args = ("--format", "parquet", "--value", "AskReddit,ukraine", "--fields", "id,subreddit,score",
+            "--batch_size", "1")
+    whole = run_filter(PYTHON_SCRIPT, dump_dir, tmp_path / "whole", config_path, *args)
+    parts = run_filter(PYTHON_SCRIPT, dump_dir, tmp_path / "parts", config_path, *args, "--partition_by_value")
+
+    assert whole.returncode == 0, whole.stderr
+    assert parts.returncode == 0, parts.stderr
+    df = read_parquet_output(tmp_path / "whole")
+    for value in ("AskReddit", "ukraine"):
+        expected = df[df["subreddit"].str.lower() == value.lower()].reset_index(drop=True)
+        pd.testing.assert_frame_equal(read_parquet_output(tmp_path / "parts" / f"subreddit={value}"), expected)
+
+
+def test_values_together_buffer_at_most_batch_size(tmp_path, config_path):
+    """Records go to disk once all values together hold batch_size of them, so memory
+    does not grow with the number of values."""
+    from reddit_zst_filter_zstandard import PartitionedWriter
+    values = {f"v{i}": f"v{i}" for i in range(10)}
+    writer = PartitionedWriter(str(tmp_path / "RC_2020-01.csv"), "subreddit", values, "csv",
+                               Config(str(config_path)), ["id", "subreddit"], 10)
+    for i in range(10):
+        writer.add({"id": str(i), "subreddit": f"v{i}"})
+
+    on_disk = sum(p.stat().st_size for p in tmp_path.rglob("RC_2020-01*") if p.is_file())
+    writer.close()
+
+    assert on_disk > 0
+
+
+def test_partitioned_parquet_keeps_no_file_open_per_value(tmp_path, config_path):
+    """Hundreds of values must not hit the limit of open files (256 on macOS)."""
+    from reddit_zst_filter_zstandard import PartitionedWriter
+    values = {f"v{i}": f"v{i}" for i in range(40)}
+    writer = PartitionedWriter(str(tmp_path / "RC_2020-01.parquet"), "subreddit", values, "parquet",
+                               Config(str(config_path)), ["id", "subreddit"], 2)
+    for i in range(80):
+        writer.add({"id": str(i), "subreddit": f"v{i % 40}"})
+
+    folder = os.path.normcase(str(tmp_path))
+    still_open = [f.path for f in psutil.Process().open_files() if os.path.normcase(f.path).startswith(folder)]
+    writer.close()
+
+    assert still_open == []
+    for i in range(40):
+        df = pd.read_parquet(tmp_path / f"subreddit=v{i}" / "RC_2020-01.parquet")
+        assert df["id"].tolist() == [str(i), str(i + 40)]

@@ -15,7 +15,7 @@ MANIFEST_NAME = "_manifest.jsonl"
 LOCK_NAME = "_run.lock"
 
 # Temporary files our writers create; a run that was killed can leave them behind
-LEFTOVER_SUFFIXES = (".parquet.tmp", ".csv.tmp", ".csv.gz.tmp")
+LEFTOVER_SUFFIXES = (".parquet.tmp", ".parquet.rows.tmp", ".csv.tmp", ".csv.gz.tmp")
 
 
 def filter_signature(args, fields: Optional[List[str]]) -> str:
