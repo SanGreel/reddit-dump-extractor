@@ -3,3 +3,4 @@ output
 logs
 venv
 __pycache__/
+.DS_Store

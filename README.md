@@ -11,7 +11,7 @@ This repository provides **two separate methods** for processing large volumes o
 | Method               | File                             | Technology | RAM | Best For |
 |----------------------|----------------------------------|-----------|-----|----------|
 | **zstd_jq**          | `reddit_zst_filter_zstd_jq.py`   | Shell Pipes | Very Low (2-4GB) | Huge files, limited RAM |
-| **zstandard_python** | `reddit_zst_filter_zstandard.py` | Python | High (8GB+); low with `--fields` | Speed, error tracking |
+| **zstandard_python** | `reddit_zst_filter_zstandard.py` | Python | About 1 GB plus the matched records; flat with `--fields` | Speed, error tracking, resume, Arctic Shift API |
 
 > **Note.** The byte-level prefilter and streaming output (`--fields`), described in
 > [Faster filtering and flat memory](#faster-filtering-and-flat-memory), are implemented
@@ -60,16 +60,16 @@ pip3 install -r requirements.txt
 
 **Run:** `reddit_zst_filter_zstd_jq.py`
 
-Uses Unix pipes (`zstd` + `jq` + GNU `split`, installed as `gsplit` on macOS) for streaming processing. Minimizes RAM usage by not storing data in memory.
+Uses Unix pipes (`zstd` + `jq` + GNU `split`, installed as `gsplit` on macOS) for streaming processing. Decompression and filtering happen in the pipes, outside Python; only the matched records are held in memory before the output file is written.
 
 At start the script checks that these tools are installed and stops with a message if one is missing. It needs a Unix shell, so on Windows run it inside WSL.
 
 ### Features
 
 - Very low RAM usage (2-4GB sufficient)
-- Streaming processing without memory storage
+- Streaming decompression and filtering; only matches are kept in memory
 - Automatic chunking
-- ⚙Optimized for huge files (>5GB)
+- Optimized for huge files (>5GB)
 
 ### Usage
 
@@ -233,12 +233,24 @@ Equivalence on edge cases: `python tests/test_equivalence.py`.
 These numbers were measured before the fixes for matching and output were
 added. Since then nulls stay null and nested fields are written as JSON, so the
 output is no longer byte-identical to `main` (which writes `None` and Python
-text); the benchmark checks that it holds the same records instead. On a
-synthetic 1M-line comment dump the fixes did not change the speed (10.1 s
-before, 10.5 s after, same peak memory).
+text); the benchmark checks that it holds the same records instead.
 
-Reproduce the comparison on your own dump (baseline = `main`, output checked
-byte-for-byte, peak memory measured per run):
+**After the fixes, resume and `--source arctic`** (first 1,000,000 lines of
+`RS_2026-07`, 3 subreddits, 3,638 matches; MacBook, Apple M3, Python 3.10):
+
+| | wall time | lines/s | peak RSS | output |
+|---|---|---|---|---|
+| original (`main`) | 28.5 s | 35k | 2.45 GB | reference |
+| all fields | 9.2 s | 109k | 0.89 GB | same records |
+| `--fields comments` | 8.3 s | 120k | 0.84 GB | same records |
+
+On this laptop `main` took 28.5–45.4 s on this sample in different runs and the
+new version 8.8–10.9 s, so expect about 3–5× faster with a third to a half of the
+peak memory.
+
+Reproduce the comparison on your own dump (baseline = `main` or any other git ref
+with `--baseline-ref`; the output is checked to be byte-identical or to hold the
+same records; peak memory is measured per run):
 
 ```bash
 python benchmarks/compare_with_baseline.py /path/to/RC_2023-01.zst \
@@ -310,6 +322,8 @@ python reddit_zst_filter_zstandard.py /path/to/dumps --value ukraine   # does on
   `_monthly_totals.csv`).
 
 Resume is in the Python method only; the jq method always processes every file.
+The jq method also stops with a message if it is given `--fields`, `--batch_size`,
+`--workers` or `--no_prefilter`, which only the Python method has.
 
 ### One folder per value (`--partition_by_value`)
 

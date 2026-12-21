@@ -179,8 +179,17 @@ def process_file_shell(
             log.warning(f"Failed to remove temp directory {temp_dir}: {e}")
 
 
+# Options of the shared parser that only reddit_zst_filter_zstandard.py implements
+PYTHON_ONLY_OPTIONS = (("--fields", "fields", None), ("--batch_size", "batch_size", None),
+                       ("--workers", "workers", 1), ("--no_prefilter", "no_prefilter", False))
+
+
 def main():
     args = parse_arguments()
+    used = [flag for flag, name, default in PYTHON_ONLY_OPTIONS if getattr(args, name) != default]
+    if used:
+        sys.exit(f"{', '.join(used)} work only with reddit_zst_filter_zstandard.py; "
+                 f"the zstd_jq method does not have them")
     config = Config(args.config)
     args.format = resolve_output_format(args.format, config)
     log = setup_logging(config)
