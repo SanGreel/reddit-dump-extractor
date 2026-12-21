@@ -127,3 +127,16 @@ def test_subreddit_and_author_with_the_same_name_are_counted_apart(fake_arctic, 
         rows = list(csv.DictReader(f))
     assert sorted((r.get("field"), r["value"], r["comments_total"]) for r in rows) == [
         ("author", "foo", "4"), ("subreddit", "foo", "30")]
+
+
+def test_totals_redo_counts_again(fake_arctic, tmp_path, config_path):
+    fill(fake_arctic)
+    out = tmp_path / "out"
+    args = ("--value", "AskReddit", "--kind", "comments", "--totals", "--start", "2020-01", "--end", "2020-01")
+    assert run_arctic(fake_arctic, out, config_path, *args).returncode == 0
+    fake_arctic.records["comments"] += make_records(5, "AskReddit", *JAN, prefix="late")
+
+    result = run_arctic(fake_arctic, out, config_path, *args, "--redo")
+
+    assert result.returncode == 0, result.stderr
+    assert read_totals(out)["2020-01"]["comments_total"] == "35"

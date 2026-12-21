@@ -356,7 +356,7 @@ python reddit_zst_filter_zstandard.py --source arctic \
 |--------|-------------|---------|
 | `--source arctic` | Download from the API | `dumps` |
 | `--start` | First month, e.g. `2020-01` | required |
-| `--end` | Last month (a finished one) | last full month |
+| `--end` | Last month (one that ended at least 3 days ago) | the last such month |
 | `--kind` | `comments`, `submissions` or `both` | `both` |
 | `--min_interval` | Minimum seconds between requests, over all workers | `0.5` (2 requests/s) |
 | `--sample N` | Download a reproducible random sample of about N records per value and month | whole months |
@@ -370,6 +370,9 @@ python reddit_zst_filter_zstandard.py --source arctic \
   server errors are retried with waits.
 - A month that fails is not written (no half months) and is listed at the end;
   run the same command again to get it. Finished months are skipped, as with dumps.
+- A month can be downloaded from 3 days after it ends: the API keeps updating
+  records (scores, comment counts) for about 36 hours after they are posted. A later
+  `--end` is refused, so no month is recorded as done before the API has all of it.
 
 **Samples.** `--sample 1000` cuts each month into short time slots, shuffles them
 with `--seed` and downloads whole slots until it has at least 1,000 records per
@@ -398,7 +401,7 @@ submissions per value and month to `_monthly_totals.csv` (columns `field, value,
 comments_total, comments_source, submissions_total, submissions_source`). For
 subreddits it uses the API's precomputed monthly statistics where they exist
 (`statistics`), otherwise an exact count (`exact_count`). Months already in the file
-are not counted again.
+are not counted again; with `--redo` they are.
 
 ```bash
 python reddit_zst_filter_zstandard.py --source arctic \

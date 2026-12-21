@@ -190,18 +190,35 @@ def test_start_needs_source_arctic(dump_dir, tmp_path, config_path):
     assert "--start needs --source arctic" in result.stderr
 
 
-def test_end_month_that_is_not_over_is_refused(fake_arctic, tmp_path, config_path):
-    """A month still in progress would be recorded as done with only part of its records."""
-    from reddit_arctic_source import last_full_month
-    y, m = map(int, last_full_month().split("-"))
-    current = f"{y + 1}-01" if m == 12 else f"{y}-{m + 1:02d}"
+def test_end_month_that_is_not_ready_is_refused(fake_arctic, tmp_path, config_path):
+    """A month the API is still filling would be recorded as done with only part of its records."""
+    from reddit_arctic_source import last_ready_month
+    y, m = map(int, last_ready_month().split("-"))
+    too_recent = f"{y + 1}-01" if m == 12 else f"{y}-{m + 1:02d}"
 
     result = run_arctic(fake_arctic, tmp_path / "out", config_path,
-                        "--value", "AskReddit", "--start", "2020-01", "--end", current)
+                        "--value", "AskReddit", "--start", "2020-01", "--end", too_recent)
 
     assert result.returncode == 2
-    assert f"--end {current} is not over yet" in result.stderr
+    assert f"--end {too_recent} is too recent" in result.stderr
     assert fake_arctic.log == []
+
+
+def test_month_is_ready_three_days_after_it_ends():
+    """Arctic Shift updates records with a delay of about 36 hours."""
+    from datetime import datetime, timezone
+
+    from reddit_arctic_source import last_ready_month
+
+    def at(*day):
+        return last_ready_month(datetime(*day, tzinfo=timezone.utc))
+
+    assert at(2026, 12, 1) == "2026-10"
+    assert at(2026, 12, 3, 23, 59) == "2026-10"
+    assert at(2026, 12, 4) == "2026-11"
+    assert at(2026, 12, 31) == "2026-11"
+    assert at(2027, 1, 2) == "2026-11"
+    assert at(2027, 1, 4) == "2026-12"
 
 
 def test_ctrl_c_is_noticed_while_requests_are_waiting(fake_arctic, tmp_path, config_path):

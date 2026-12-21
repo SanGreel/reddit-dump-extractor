@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterator, List, Optional, Tuple
 
 import requests
@@ -63,9 +63,15 @@ def month_list(start: str, end: str) -> List[str]:
     return out
 
 
-def last_full_month() -> str:
-    now = datetime.now(timezone.utc)
-    y, m = (now.year - 1, 12) if now.month == 1 else (now.year, now.month - 1)
+# Days after a month ends before it counts as ready: the API keeps updating records
+# (scores, comment counts) for about 36 hours after they are posted
+READY_DAYS = 3
+
+
+def last_ready_month(now: Optional[datetime] = None) -> str:
+    """The last month that ended at least READY_DAYS ago."""
+    t = (now or datetime.now(timezone.utc)) - timedelta(days=READY_DAYS)
+    y, m = (t.year - 1, 12) if t.month == 1 else (t.year, t.month - 1)
     return f"{y}-{m:02d}"
 
 
@@ -128,12 +134,12 @@ def write_totals(path: str, totals: Dict[Tuple[str, str, str], dict]):
 
 
 def count_totals(client: "ArcticClient", field: str, typed: List[str], months: List[str], kinds: List[str],
-                 path: str, log: logging.Logger) -> List[str]:
+                 path: str, log: logging.Logger, redo: bool = False) -> List[str]:
     """Count records per value, month and kind into the totals CSV at path.
 
     Uses the API's precomputed monthly statistics where it has them (subreddits,
     from 2018 on), else exact counts. Months already in the file are not counted
-    again. Returns the "value|kind|month" entries that could not be counted.
+    again, unless redo. Returns the "value|kind|month" entries that could not be counted.
     """
     totals = read_totals(path)
     failed = []
@@ -141,7 +147,7 @@ def count_totals(client: "ArcticClient", field: str, typed: List[str], months: L
         endpoint = KINDS[kind][0]
         for value in typed:
             missing = [ym for ym in months
-                       if totals.get((field, value.lower(), ym), {}).get(f"{kind}_total") in (None, "")]
+                       if redo or totals.get((field, value.lower(), ym), {}).get(f"{kind}_total") in (None, "")]
             if not missing:
                 continue
             statistics = {}

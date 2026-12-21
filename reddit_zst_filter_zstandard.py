@@ -342,7 +342,8 @@ def add_python_method_arguments(parser):
         default='dumps'
     )
     arctic.add_argument("--start", help="First month to download, e.g. 2020-01 (needed for --source arctic)")
-    arctic.add_argument("--end", help="Last month to download (default: last full month)")
+    arctic.add_argument("--end", help="Last month to download (default: the last month that ended at least "
+                                      "3 days ago)")
     arctic.add_argument(
         "--kind",
         help="What to download: comments, submissions or both (default: both)",
@@ -366,7 +367,8 @@ def add_python_method_arguments(parser):
     arctic.add_argument("--seed", help="With --sample: seed of the random order (default: reddit-dump-extractor-v1)")
     arctic.add_argument(
         "--totals",
-        help="Only count records per value, month and kind into _monthly_totals.csv; download nothing",
+        help="Only count records per value, month and kind into _monthly_totals.csv; download nothing "
+             "(with --redo, count months that are already in it again)",
         action='store_true',
         default=None
     )
@@ -384,7 +386,7 @@ def parse_python_arguments():
     add_python_method_arguments(parser)
     args = parser.parse_args()
     if args.source == 'arctic':
-        from reddit_arctic_source import DEFAULT_API, DEFAULT_SEED, FILTER_FIELDS, last_full_month
+        from reddit_arctic_source import DEFAULT_API, DEFAULT_SEED, FILTER_FIELDS, READY_DAYS, last_ready_month
         if args.input is not None:
             parser.error("--source arctic downloads from the API; leave out the input folder")
         if args.field not in FILTER_FIELDS:
@@ -393,13 +395,14 @@ def parse_python_arguments():
             parser.error("--source arctic does not support --regex")
         if not args.start:
             parser.error("--source arctic needs --start (first month, e.g. 2020-01)")
-        args.end = args.end or last_full_month()
+        args.end = args.end or last_ready_month()
         for name in ("start", "end"):
             if not _MONTH_RE.match(getattr(args, name)):
                 parser.error(f"--{name} must be a month like 2020-01")
-        if args.end > last_full_month():
-            # it would be recorded as done with only part of its records
-            parser.error(f"--end {args.end} is not over yet; the last full month is {last_full_month()}")
+        if args.end > last_ready_month():
+            # it would be recorded as done while the API may still add or update its records
+            parser.error(f"--end {args.end} is too recent: a month is ready {READY_DAYS} days after it ends; "
+                         f"the last ready month is {last_ready_month()}")
         if args.start > args.end:
             parser.error("--start is after --end")
         args.kind = args.kind or 'both'
@@ -446,7 +449,7 @@ def run_arctic(args, config, log, values, fields, batch_size, signature, manifes
         path = os.path.join(args.output_dir, TOTALS_NAME)
         kinds = ['comments', 'submissions'] if args.kind == 'both' else [args.kind]
         failed = count_totals(client, args.field, list(typed.values()), month_list(args.start, args.end),
-                              kinds, path, log)
+                              kinds, path, log, redo=args.redo)
         log.info(f"Monthly totals: {path} ({client.requests:,} API requests)")
         if failed:
             log.error(f"{len(failed)} month(s) could not be counted; run the same command again to retry:")
