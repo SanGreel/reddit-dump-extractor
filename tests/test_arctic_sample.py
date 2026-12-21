@@ -17,6 +17,11 @@ def sample_ids(out, batch=1):
     return read_parquet_output(out, f"RC_2020-01_sample_b{batch}")["id"].tolist()
 
 
+def plan_entry(out, key="askreddit|2020-01"):
+    plan = json.loads((out / "_sample_plan_subreddit_comments.json").read_text(encoding="utf-8"))
+    return plan["entries"][key]
+
+
 def last_record(out):
     return json.loads((out / "_manifest.jsonl").read_text(encoding="utf-8").splitlines()[-1])
 
@@ -152,3 +157,23 @@ def test_samples_of_subreddit_and_author_with_the_same_name_are_planned_apart(fa
 
     assert (by_author["rows"], by_author["complete_month"]) == (60, True)  # fewer than 100: the whole month
     assert subreddit_batch_2["rows"] >= 100 and not subreddit_batch_2["complete_month"]
+
+
+def test_batch_run_again_takes_the_same_slots(fake_arctic, tmp_path, config_path):
+    """A batch run again takes exactly its saved slots, even when the API now has other
+    records, so it never overlaps the batches after it."""
+    fake_arctic.records["comments"] = make_records(600, "AskReddit", START, END)
+    out = tmp_path / "out"
+    assert sample(fake_arctic, out, config_path, "--sample", "100").returncode == 0
+    assert sample(fake_arctic, out, config_path, "--sample", "100", "--batch", "2").returncode == 0
+    second = set(sample_ids(out, 2))
+    saved = plan_entry(out)["batches"]["1"]
+    fake_arctic.records["comments"] = fake_arctic.records["comments"][::2]  # half of them are gone now
+
+    again = sample(fake_arctic, out, config_path, "--sample", "100", "--redo")
+
+    assert again.returncode == 0, again.stderr
+    first = set(sample_ids(out, 1))
+    assert first and not first & second
+    now = plan_entry(out)["batches"]["1"]
+    assert (now["start_pos"], now["end_pos"]) == (saved["start_pos"], saved["end_pos"])

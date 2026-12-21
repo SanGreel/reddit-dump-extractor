@@ -241,7 +241,9 @@ def sample_month(client: "ArcticClient", plan: SamplePlan, endpoint: str, field:
     The month is cut into equal time slots, put in a fixed pseudo-random order
     (slot_order). Batch 1 takes whole slots from the top of that order until it
     has at least plan.target records; batch K continues where batch K-1 stopped,
-    so batches never overlap and all of them together are the full month. Each
+    so batches never overlap and all of them together are the full month. A batch
+    that is already in the plan takes exactly its saved slots again: the API's
+    records can change, and picking anew could overlap the batches after it. Each
     record gets `batch` and `slot_start`.
 
     Returns {"rows", "complete_month", "batch_info"}; save batch_info in the plan
@@ -251,17 +253,21 @@ def sample_month(client: "ArcticClient", plan: SamplePlan, endpoint: str, field:
     start, end = month_bounds(ym)
     slot_s = entry["slot_minutes"] * 60
     n_slots = -(-(end - start) // slot_s)
-    earlier = {int(b): v for b, v in entry["batches"].items() if int(b) < batch}
-    if earlier and max(v["end_pos"] for v in earlier.values()) >= n_slots:
-        return {"rows": 0, "complete_month": True, "batch_info": None}  # earlier batches took it all
-    for b in range(1, batch):
-        if b not in earlier:
-            raise RuntimeError(f"batch {b} is missing for {value} {ym} - run --batch {b} first")
-    prev_end = max((v["end_pos"] for v in earlier.values()), default=0)
+    saved = entry["batches"].get(str(batch))
+    if saved is not None:
+        first, last = saved["start_pos"], saved["end_pos"]
+    else:
+        earlier = {int(b): v for b, v in entry["batches"].items() if int(b) < batch}
+        if earlier and max(v["end_pos"] for v in earlier.values()) >= n_slots:
+            return {"rows": 0, "complete_month": True, "batch_info": None}  # earlier batches took it all
+        for b in range(1, batch):
+            if b not in earlier:
+                raise RuntimeError(f"batch {b} is missing for {value} {ym} - run --batch {b} first")
+        first, last = max((v["end_pos"] for v in earlier.values()), default=0), None
     order = slot_order(plan.seed, value, ym, n_slots)
     api_fields = list(dict.fromkeys([*fields, field])) if fields else None
-    pos, rows = prev_end, 0
-    while pos < n_slots and rows < plan.target:
+    pos, rows = first, 0
+    while pos < n_slots and (rows < plan.target if last is None else pos < last):
         s0 = start + order[pos] * slot_s
         s1 = min(s0 + slot_s, end)
         for record in client.fetch_range(endpoint, field, value, s0, s1, api_fields):
@@ -270,7 +276,7 @@ def sample_month(client: "ArcticClient", plan: SamplePlan, endpoint: str, field:
                 rows += 1
         pos += 1
     return {"rows": rows, "complete_month": pos >= n_slots,
-            "batch_info": {"start_pos": prev_end, "end_pos": pos, "rows": rows}}
+            "batch_info": {"start_pos": first, "end_pos": pos, "rows": rows}}
 
 
 class Stop(Exception):
