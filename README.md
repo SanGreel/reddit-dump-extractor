@@ -339,9 +339,9 @@ the dumps (`RC_2020-01` for comments, `RS_2020-01` for submissions), with the sa
 columns, so the code that reads them does not change.
 
 ```bash
-# all comments and submissions of two subreddits, January to June 2020
+# all comments and submissions of two small subreddits, January to June 2020
 python reddit_zst_filter_zstandard.py --source arctic \
-  --value "AskReddit,ukraine" --start 2020-01 --end 2020-06
+  --value "ukraine,kyiv" --start 2020-01 --end 2020-06
 
 # only submissions, only some fields, as Parquet
 python reddit_zst_filter_zstandard.py --source arctic \
@@ -364,6 +364,10 @@ python reddit_zst_filter_zstandard.py --source arctic \
 | `--seed` | With `--sample`: seed of the random order | `reddit-dump-extractor-v1` |
 | `--totals` | Only count records per value, month and kind into `_monthly_totals.csv` | off |
 
+- **Use it for small and medium subreddits, single authors and `--sample`.** Arctic Shift
+  is a free service: its docs ask users to be considerate and to use the monthly dumps
+  for massive amounts of data. For big subreddits (AskReddit, worldnews, ...) download
+  the dump torrents instead.
 - Filters by `subreddit` or `author` only (what the API can search), without `--regex`.
 - `--workers N` downloads N months at once; they share one rate limit, so the API
   is not asked faster than `--min_interval` allows. Rate limits (HTTP 429) and
@@ -379,6 +383,9 @@ with `--seed` and downloads whole slots until it has at least 1,000 records per
 value. Months with fewer records are downloaded whole. Each record gets the
 columns `batch` and `slot_start`. `--batch 2` gives another sample of the same size
 that never overlaps batch 1; all batches together are the whole month.
+This is a cluster sample by time, not a simple random sample of records: records in
+one slot often come from the same threads and events, so treat slots (`slot_start`)
+as clusters when you compute standard errors.
 
 ```bash
 python reddit_zst_filter_zstandard.py --source arctic \
@@ -400,7 +407,8 @@ a plan exists, its seed and sample size win over the command line.
 submissions per value and month to `_monthly_totals.csv` (columns `field, value, month,
 comments_total, comments_source, submissions_total, submissions_source`). For
 subreddits it uses the API's precomputed monthly statistics where they exist
-(`statistics`), otherwise an exact count (`exact_count`). Months already in the file
+(`statistics`), otherwise an exact count (`exact_count`). The statistics can be
+slightly off, especially for recent months, since the API updates them over a few days. Months already in the file
 are not counted again; with `--redo` they are.
 
 ```bash

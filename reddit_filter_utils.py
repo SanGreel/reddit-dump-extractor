@@ -66,6 +66,53 @@ class TruncatedFileError(Exception):
     """The .zst file ends in the middle of a zstd frame, e.g. after an interrupted download."""
 
 
+_ZSTD_MAGIC = 0xFD2FB528
+
+
+def zst_ends_cleanly(path: str) -> bool:
+    """True when every zstd frame in the file is complete.
+
+    Walks the frame and block headers without decompressing: a few small reads
+    per compressed block, about a second for a 30 GB dump. A file cut short (an
+    interrupted download) ends inside a frame, so this returns False for it.
+    """
+    size = os.path.getsize(path)
+    pos = 0
+    with open(path, 'rb') as f:
+        while pos < size:
+            f.seek(pos)
+            head = f.read(18)  # the longest possible frame header
+            if len(head) < 8:
+                return False
+            magic = int.from_bytes(head[:4], 'little')
+            if magic & 0xFFFFFFF0 == 0x184D2A50:  # skippable frame: magic, 4-byte size, data
+                pos += 8 + int.from_bytes(head[4:8], 'little')
+                continue
+            if magic != _ZSTD_MAGIC:
+                return False
+            try:
+                header_size = zstandard.frame_header_size(head)
+                has_checksum = zstandard.get_frame_parameters(head).has_checksum
+            except zstandard.ZstdError:
+                return False
+            pos += header_size
+            while True:
+                f.seek(pos)
+                raw = f.read(3)
+                if len(raw) < 3:
+                    return False
+                header = int.from_bytes(raw, 'little')
+                last, block_type, block_size = header & 1, (header >> 1) & 3, header >> 3
+                if block_type == 3:  # reserved: not a valid block
+                    return False
+                pos += 3 + (1 if block_type == 1 else block_size)  # an RLE block stores 1 byte
+                if last:
+                    break
+            if has_checksum:
+                pos += 4
+    return pos == size
+
+
 class FileReader:
     def __init__(self, config: Config):
         self.config = config
@@ -124,58 +171,39 @@ class FileReader:
 
         If the file ends in the middle of a zstd frame (e.g. an interrupted
         download), the complete lines are yielded, the cut-off last line is
-        dropped and TruncatedFileError is raised.
+        dropped and TruncatedFileError is raised. The stream reader itself
+        stops quietly at a cut, so this is checked from the frame and block
+        headers first (zst_ends_cleanly), which costs about a second for a
+        30 GB file and keeps the reader's memory use as before.
         """
         chunk_size = self.config.get('file_reading', 'chunk_size_bytes')
-        read_size = min(chunk_size, 1 << 20)  # compressed bytes per read
         compressed_size = os.path.getsize(file_path)
-        dctx = zstandard.ZstdDecompressor(
-            max_window_size=self.config.get('file_reading', 'zst_max_window_size_bytes'))
+        complete = zst_ends_cleanly(file_path)
         with open(file_path, 'rb') as file_handle:
-            dobj = dctx.decompressobj()
-            in_frame = False  # dobj got input but has not reached the end of its frame
-            pieces, size = [], 0
+            reader = zstandard.ZstdDecompressor(
+                max_window_size=self.config.get('file_reading', 'zst_max_window_size_bytes')
+            ).stream_reader(file_handle, read_across_frames=True)  # zstd -dc reads every frame too
             remainder = b''
             while True:
-                raw = file_handle.read(read_size)
-                if not raw:
+                chunk = reader.read(chunk_size)
+                if not chunk:
                     break
-                while raw:
-                    out = dobj.decompress(raw)
-                    in_frame = True
-                    raw = b''
-                    if dobj.eof:
-                        # A file can hold several frames; zstd -dc reads them all
-                        raw = dobj.unused_data
-                        dobj = dctx.decompressobj()
-                        in_frame = False
-                    if out:
-                        pieces.append(out)
-                        size += len(out)
-                if size < chunk_size:
-                    continue
-                pieces.insert(0, remainder)
-                data = b''.join(pieces)  # one copy; remainder + join would make two
-                pieces, size, out = [], 0, None  # out is the last piece: let it go too
+                data = remainder + chunk
+                del chunk
                 last_nl = data.rfind(b'\n')
                 if last_nl == -1:
                     remainder = data
                     continue
                 remainder = data[last_nl + 1:]
                 block = data[:last_nl + 1]
-                del data  # don't hold a second copy of the block while the next one is read
+                del data  # don't hold a second copy of the block while the caller works on it
                 yield block, file_handle.tell(), compressed_size
                 del block
-            data = remainder + b''.join(pieces)
-            if in_frame:
-                last_nl = data.rfind(b'\n')
-                if last_nl != -1:
-                    yield data[:last_nl + 1], compressed_size, compressed_size
-                raise TruncatedFileError("file ends in the middle of a zstd frame (truncated download?)")
-            if data:
-                if not data.endswith(b'\n'):
-                    data += b'\n'  # last line of a file that doesn't end with a newline
-                yield data, compressed_size, compressed_size
+            reader.close()
+        if not complete:
+            raise TruncatedFileError("file ends in the middle of a zstd frame (truncated download?)")
+        if remainder:
+            yield remainder + b'\n', compressed_size, compressed_size  # last line without a newline
 
 
 class MemoryMonitor:

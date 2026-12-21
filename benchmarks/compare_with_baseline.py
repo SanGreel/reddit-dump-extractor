@@ -158,7 +158,11 @@ def main():
         # ---- baseline code from git
         base_dir = os.path.join(tmp, "baseline")
         os.makedirs(base_dir)
-        for f in BASELINE_FILES:
+        # every top-level .py file of the ref (newer versions import more modules) and config.json
+        listed = subprocess.run(["git", "-C", REPO, "ls-tree", "--name-only", args.baseline_ref],
+                                capture_output=True, text=True).stdout.split()
+        files = sorted(set(BASELINE_FILES) | {f for f in listed if f.endswith(".py")})
+        for f in files:
             content = subprocess.run(["git", "-C", REPO, "show", f"{args.baseline_ref}:{f}"],
                                      capture_output=True).stdout
             if not content:
@@ -239,8 +243,10 @@ def main():
             txt = txt.replace("✓", c("✓", GREEN)).replace("✗", c("✗", RED))
             print(txt)
         print()
-        print(c(f"speed-up  {speed:.1f}×", BOLD + ";" + GREEN) + "   " +
-              c(f"peak memory  −{mem:.0%}", BOLD + ";" + GREEN))
+        speed_txt = f"speed-up  {speed:.1f}×" if speed >= 1 else f"slow-down  {1 / speed:.1f}×"
+        mem_txt = f"peak memory  −{mem:.0%}" if mem >= 0 else f"peak memory  +{-mem:.0%}"
+        print(c(speed_txt, BOLD + ";" + (GREEN if speed >= 1 else RED)) + "   " +
+              c(mem_txt, BOLD + ";" + (GREEN if mem >= 0 else RED)))
         if par:
             (w1, r1), (wn, rn) = par
             print(c(f"--workers  {args.workers} files: {fmt_s(r1['wall'])} with 1 worker → "
@@ -256,7 +262,9 @@ def main():
         for row in rows:
             print("| " + " | ".join(row) + " |")
         outcome = {"byte-identical ✓": "identical output", "same records ✓": "same records"}.get(same, "different output")
-        print(f"\n**{speed:.1f}× faster, {mem:.0%} less peak memory**, {outcome}.")
+        speed_md = f"{speed:.1f}× faster" if speed >= 1 else f"{1 / speed:.1f}× slower"
+        mem_md = f"{mem:.0%} less peak memory" if mem >= 0 else f"{-mem:.0%} more peak memory"
+        print(f"\n**{speed_md}, {mem_md}**, {outcome}.")
         if par:
             (w1, r1), (wn, rn) = par
             print(f"\n`--workers {wn}` on {args.workers} files: {fmt_s(r1['wall'])} → {fmt_s(rn['wall'])} "
