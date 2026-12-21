@@ -116,7 +116,7 @@ def test_sample_plan_file_is_written(fake_arctic, tmp_path, config_path):
 
     sample(fake_arctic, out, config_path, "--sample", "100")
 
-    plan = json.loads((out / "_sample_plan_comments.json").read_text(encoding="utf-8"))
+    plan = json.loads((out / "_sample_plan_subreddit_comments.json").read_text(encoding="utf-8"))
     assert plan["seed"] == "reddit-dump-extractor-v1" and plan["target"] == 100
     entry = plan["entries"]["askreddit|2020-01"]
     assert entry["count_estimate"] == 600
@@ -133,3 +133,22 @@ def test_batch_needs_sample(fake_arctic, tmp_path, config_path):
     result = sample(fake_arctic, tmp_path / "out", config_path, "--batch", "2")
     assert result.returncode == 2
     assert "--batch needs --sample" in result.stderr
+
+
+def test_samples_of_subreddit_and_author_with_the_same_name_are_planned_apart(fake_arctic, tmp_path, config_path):
+    authored = [{**r, "author": "foo"} for r in make_records(60, "other", START, END, prefix="a")]
+    fake_arctic.records["comments"] = make_records(600, "foo", START, END, prefix="s") + authored
+    out = tmp_path / "out"
+
+    def run(field, batch):
+        result = run_arctic(fake_arctic, out, config_path, "--value", "foo", "--field", field, "--kind", "comments",
+                            *JAN, "--sample", "100", "--batch", str(batch))
+        assert result.returncode == 0, result.stderr
+        return last_record(out)
+
+    run("subreddit", 1)
+    by_author = run("author", 1)
+    subreddit_batch_2 = run("subreddit", 2)
+
+    assert (by_author["rows"], by_author["complete_month"]) == (60, True)  # fewer than 100: the whole month
+    assert subreddit_batch_2["rows"] >= 100 and not subreddit_batch_2["complete_month"]

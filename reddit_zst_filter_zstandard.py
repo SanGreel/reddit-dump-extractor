@@ -481,7 +481,8 @@ def run_arctic(args, config, log, values, fields, batch_size, signature, manifes
             out_fields = fields + [f for f in ("batch", "slot_start") if f not in fields]
         for kind in kinds:
             endpoint = KINDS[kind][0]
-            plans[kind] = SamplePlan(os.path.join(args.output_dir, f"_sample_plan_{kind}.json"),
+            # one plan per field: a subreddit and an author can have the same name
+            plans[kind] = SamplePlan(os.path.join(args.output_dir, f"_sample_plan_{args.field}_{kind}.json"),
                                      args.seed, SLOT_TARGETS[endpoint], args.sample, log)
 
     statistics, statistics_lock = {}, threading.Lock()

@@ -112,3 +112,18 @@ def test_totals_and_sample_together_are_refused(fake_arctic, tmp_path, config_pa
                         "--totals", "--sample", "10", *TWO_MONTHS)
     assert result.returncode == 2
     assert "--totals only counts" in result.stderr
+
+
+def test_subreddit_and_author_with_the_same_name_are_counted_apart(fake_arctic, tmp_path, config_path):
+    authored = [{**r, "author": "foo"} for r in make_records(4, "other", *JAN, prefix="a")]
+    fake_arctic.records["comments"] = make_records(30, "foo", *JAN, prefix="s") + authored
+    out = tmp_path / "out"
+    args = ("--value", "foo", "--kind", "comments", "--totals", "--start", "2020-01", "--end", "2020-01")
+
+    assert run_arctic(fake_arctic, out, config_path, "--field", "subreddit", *args).returncode == 0
+    assert run_arctic(fake_arctic, out, config_path, "--field", "author", *args).returncode == 0
+
+    with open(out / "_monthly_totals.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert sorted((r.get("field"), r["value"], r["comments_total"]) for r in rows) == [
+        ("author", "foo", "4"), ("subreddit", "foo", "30")]

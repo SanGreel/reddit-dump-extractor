@@ -103,21 +103,21 @@ def download_month(client: "ArcticClient", endpoint: str, field: str, values, ty
 
 
 TOTALS_NAME = "_monthly_totals.csv"
-TOTALS_COLUMNS = ["value", "month", "comments_total", "comments_source",
+TOTALS_COLUMNS = ["field", "value", "month", "comments_total", "comments_source",
                   "submissions_total", "submissions_source"]
 
 
-def read_totals(path: str) -> Dict[Tuple[str, str], dict]:
-    """Rows of the totals file keyed by (value in lowercase, month)."""
+def read_totals(path: str) -> Dict[Tuple[str, str, str], dict]:
+    """Rows of the totals file keyed by (field, value in lowercase, month)."""
     totals = {}
     if os.path.exists(path):
         with open(path, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                totals[(row["value"].lower(), row["month"])] = row
+                totals[(row["field"], row["value"].lower(), row["month"])] = row
     return totals
 
 
-def write_totals(path: str, totals: Dict[Tuple[str, str], dict]):
+def write_totals(path: str, totals: Dict[Tuple[str, str, str], dict]):
     tmp = path + ".tmp"
     with open(tmp, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=TOTALS_COLUMNS, restval="")
@@ -141,7 +141,7 @@ def count_totals(client: "ArcticClient", field: str, typed: List[str], months: L
         endpoint = KINDS[kind][0]
         for value in typed:
             missing = [ym for ym in months
-                       if totals.get((value.lower(), ym), {}).get(f"{kind}_total") in (None, "")]
+                       if totals.get((field, value.lower(), ym), {}).get(f"{kind}_total") in (None, "")]
             if not missing:
                 continue
             statistics = {}
@@ -165,7 +165,7 @@ def count_totals(client: "ArcticClient", field: str, typed: List[str], months: L
                     failed.append(f"{value}|{kind}|{ym}")
                     log.error(f"Could not count {value}|{kind}|{ym}: {type(exc).__name__}: {str(exc)[:200]}")
                     continue
-                row = totals.setdefault((value.lower(), ym), {"value": value, "month": ym})
+                row = totals.setdefault((field, value.lower(), ym), {"field": field, "value": value, "month": ym})
                 row[f"{kind}_total"] = count
                 row[f"{kind}_source"] = source
             write_totals(path, totals)

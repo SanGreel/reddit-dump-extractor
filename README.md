@@ -386,14 +386,14 @@ python reddit_zst_filter_zstandard.py --source arctic \
 # output/RC_2022-01_sample_b1.csv, output/RC_2022-01_sample_b2.csv, ...
 ```
 
-The slots used by each batch are saved in `_sample_plan_comments.json` /
-`_sample_plan_submissions.json` in `--output_dir`. **Keep these files with the
+The slots used by each batch are saved in `_sample_plan_subreddit_comments.json`,
+`_sample_plan_subreddit_submissions.json` (or `_author_`) in `--output_dir`. **Keep these files with the
 data**: a batch is reproducible only with its saved plan, because the number of
 records the API returns for a month can change over time. When a plan exists,
 its seed and sample size win over the command line.
 
 **Totals.** `--totals` downloads nothing; it writes the number of comments and
-submissions per value and month to `_monthly_totals.csv` (columns `value, month,
+submissions per value and month to `_monthly_totals.csv` (columns `field, value, month,
 comments_total, comments_source, submissions_total, submissions_source`). For
 subreddits it uses the API's precomputed monthly statistics where they exist
 (`statistics`), otherwise an exact count (`exact_count`). Months already in the file
