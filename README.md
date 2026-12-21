@@ -303,9 +303,11 @@ python reddit_zst_filter_zstandard.py /path/to/dumps --value ukraine   # does on
 - `--status` prints what is done (`ok` / `failed` counts, rows written) and which
   files still need a run, then exits.
 - Temporary `*.tmp` files left by a killed run are removed at the start of the next run.
-- Run one command per `--output_dir` at a time; give parallel runs their own folders.
+- Only one run at a time can use an `--output_dir`: a second one stops at once with
+  a message. Give parallel runs their own folders.
 - Code that reads every file in `--output_dir` should skip names that start with `_`
-  (`_manifest.jsonl`, and for `--source arctic` `_sample_plan_*.json` and `_monthly_totals.csv`).
+  (`_manifest.jsonl`, `_run.lock`, and for `--source arctic` `_sample_plan_*.json` and
+  `_monthly_totals.csv`).
 
 Resume is in the Python method only; the jq method always processes every file.
 

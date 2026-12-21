@@ -12,6 +12,7 @@ import os
 from typing import Dict, List, Optional
 
 MANIFEST_NAME = "_manifest.jsonl"
+LOCK_NAME = "_run.lock"
 
 # Temporary files our writers create; a run that was killed can leave them behind
 LEFTOVER_SUFFIXES = (".parquet.tmp", ".csv.tmp", ".csv.gz.tmp")
@@ -66,6 +67,28 @@ def is_done(record: Optional[dict], signature: str, output_dir: str) -> bool:
         and record.get("signature") == signature
         and all(os.path.exists(os.path.join(output_dir, p)) for p in record.get("outputs", []))
     )
+
+
+def lock_output_dir(output_dir: str):
+    """Lock output_dir for this run, so a second run cannot delete or overwrite its files.
+
+    Returns the open lock file, to keep open until the run ends, or None when another
+    run holds the lock. The operating system releases the lock when the process ends,
+    even when it is killed, so a crash never leaves the folder locked.
+    """
+    f = open(os.path.join(output_dir, LOCK_NAME), "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
 def remove_leftovers(output_dir: str) -> int:

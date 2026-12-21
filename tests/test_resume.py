@@ -1,8 +1,13 @@
 """Resume: finished files are skipped on the next run into the same --output_dir."""
 import json
 import os
+import threading
 
-from conftest import PYTHON_SCRIPT, RECORDS, read_parquet_output, run_filter, write_corrupt_zst, write_zst
+from conftest import (
+    PYTHON_SCRIPT, RECORDS, read_parquet_output, run_filter, start_arctic, wait_until, write_corrupt_zst,
+    write_zst,
+)
+from fake_arctic import make_records, month_bounds
 
 
 def run(dump_dir, out, config_path, *args):
@@ -156,3 +161,28 @@ def test_resume_with_partition_by_value(dump_dir, tmp_path, config_path):
     assert read_parquet_output(out / "subreddit=ukraine")["id"].tolist() == ["c3"]
     third = run(dump_dir, out, config_path, *args)
     assert "Skipping 1 file(s) already done" in third.stderr
+
+
+def test_second_run_into_the_same_folder_is_refused(fake_arctic, dump_dir, tmp_path, config_path):
+    """While one run writes into --output_dir, another must not delete its temporary files."""
+    fake_arctic.records["comments"] = make_records(30, "AskReddit", *month_bounds("2020-01"))
+    fake_arctic.gate = threading.Event()  # holds the first run in the middle of its download
+    out = tmp_path / "out"
+    first = start_arctic(fake_arctic, out, config_path, "--value", "AskReddit", "--kind", "comments",
+                         "--start", "2020-01", "--end", "2020-01")
+    try:
+        assert wait_until(lambda: fake_arctic.log), "the first run made no request"
+        being_written = out / "RS_2020-01.csv.tmp"  # stands for a file the first run is writing
+        being_written.write_text("id\n1\n")
+
+        second = run(dump_dir, out, config_path, "--value", "askreddit")
+
+        kept = being_written.exists()
+    finally:
+        fake_arctic.gate.set()
+        code, log = first.finish()
+    assert second.returncode == 1
+    assert f"Another run is using {out}" in second.stderr
+    assert kept
+    assert not (out / "RC_2020-01.parquet").exists()
+    assert code == 0, log

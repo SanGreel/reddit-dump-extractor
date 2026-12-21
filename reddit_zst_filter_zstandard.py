@@ -22,7 +22,7 @@ from reddit_filter_utils import (
     resolve_fields, format_eta, field_matches, write_dataframe, value_to_text
 )
 from reddit_run_state import (
-    filter_signature, read_manifest, append_manifest, is_done, remove_leftovers, print_status
+    filter_signature, read_manifest, append_manifest, is_done, lock_output_dir, remove_leftovers, print_status
 )
 
 
@@ -642,6 +642,11 @@ def main():
     log.info("=" * 80)
 
     os.makedirs(args.output_dir, exist_ok=True)
+    lock = lock_output_dir(args.output_dir)  # held until this process ends
+    if lock is None:
+        log.error(f"Another run is using {args.output_dir}; wait for it to end, "
+                  f"or give this run another --output_dir")
+        sys.exit(1)
     removed = remove_leftovers(args.output_dir)
     if removed:
         log.info(f"Removed {removed} leftover temporary file(s) from an interrupted run")

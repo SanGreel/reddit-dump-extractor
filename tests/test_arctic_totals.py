@@ -41,7 +41,7 @@ def test_totals_download_nothing(fake_arctic, tmp_path, config_path):
     run_arctic(fake_arctic, out, config_path, "--value", "AskReddit", "--totals", *TWO_MONTHS)
 
     assert fake_arctic.searches() == []
-    assert sorted(p.name for p in out.iterdir()) == ["_monthly_totals.csv"]
+    assert sorted(p.name for p in out.iterdir()) == ["_monthly_totals.csv", "_run.lock"]
 
 
 def test_totals_use_statistics_when_available(fake_arctic, tmp_path, config_path):

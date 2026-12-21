@@ -32,6 +32,7 @@ class FakeArctic:
     reject_fields:      answer 400 to requests that use fields=
     max_window_seconds: answer 422 ("server timeout") to searches over a longer window
     statistics:         months ("YYYY-MM") that /api/time_series knows about
+    gate:               a threading.Event: requests are logged, then wait until it is set
     log:                every request as {"path": ..., "params": {...}}
     """
 
@@ -41,6 +42,7 @@ class FakeArctic:
         self.reject_fields = False
         self.max_window_seconds = None
         self.statistics = set()
+        self.gate = None
         self.log = []
         self.lock = threading.Lock()
 
@@ -57,6 +59,8 @@ class FakeArctic:
                 with fake.lock:
                     fake.log.append({"path": url.path, "params": params})
                     failure = fake.failures.pop(0) if fake.failures else None
+                if fake.gate is not None:
+                    fake.gate.wait(60)
                 if failure:
                     status, headers = failure
                     self.send_response(status)
